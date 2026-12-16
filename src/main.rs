@@ -1,3 +1,4 @@
+mod constellation;
 mod core;
 mod fft;
 mod iio;
@@ -18,13 +19,18 @@ fn usage() {
     println!("  --uri URI          libiio URI of ANTSDR (default: ip:192.168.1.10)");
     println!("  --usb              use ANTSDR USB RNDIS URI ip:192.168.2.1");
     println!("  --freq HZ          initial RX LO frequency (default: 950000000)");
-    println!("  --rate HZ          sample rate (ANTSDR default 20 MHz; HackRF default 10 MHz, range 2..20 MHz)");
+    println!(
+        "  --rate HZ          sample rate (ANTSDR default 20 MHz; HackRF default 10 MHz, range 2..20 MHz)"
+    );
     println!("  --track-bw HZ      initial tracking bandwidth (default: 8000000)");
     println!("  --bw HZ            analog/baseband bandwidth (default: min(rate, 40 MHz))");
     println!("  --gain DB          manual RX gain, ANTSDR only (optional)");
-    println!("  --lna DB           HackRF RX LNA gain 0..40, step 8 (default: 16)");
-    println!("  --vga DB           HackRF RX VGA gain 0..62, step 2 (default: 20)");
+    println!("  --lna DB           HackRF RX LNA gain 0..40, step 8 (default: 0)");
+    println!("  --vga DB           HackRF RX VGA gain 0..62, step 2 (default: 0)");
     println!("  --amp              enable HackRF RF amplifier");
+    println!("  --mod MODE         constellation PSK modulation: auto, bpsk, qpsk or 8psk");
+    println!("  --modcod MOD-RATE  optional modcod for constellation view (e.g. qpsk-1/4)");
+    println!("  --symbol-rate HZ   PSK symbol rate for constellation view (0 = auto)");
     println!("  --dir DIR          directory for saved shapes and comparison (default: .)");
     println!("  --tools-dir DIR    directory containing iio_readdev/iio_attr/hackrf_transfer");
 }
@@ -51,9 +57,14 @@ fn run_live(args: &[String]) -> Result<(), String> {
     let mut track_bw = 8e6;
     let mut bw = 0.0;
     let mut gain: Option<f64> = None;
-    let mut lna = 16.0;
-    let mut vga = 20.0;
+    let mut lna = 0.0;
+    let mut vga = 0.0;
     let mut amp = false;
+    let mut mod_flag = "auto".to_string();
+    let mut modcod_flag = "auto".to_string();
+    let mut mod_explicit = false;
+    let mut modcod_explicit = false;
+    let mut symbol_rate = 0.0;
     let mut dir = PathBuf::from(".");
     let mut tools_dir: Option<String> = None;
     let mut usb = false;
@@ -107,11 +118,35 @@ fn run_live(args: &[String]) -> Result<(), String> {
                     _ => true,
                 };
             }
+            "--mod" => {
+                mod_flag = take("--mod")?;
+                mod_explicit = true;
+            }
+            "--modcod" => {
+                modcod_flag = take("--modcod")?;
+                modcod_explicit = true;
+            }
+            "--symbol-rate" => symbol_rate = parse_f64(&take("--symbol-rate")?, "--symbol-rate")?,
             "--dir" => dir = PathBuf::from(take("--dir")?),
             "--tools-dir" => tools_dir = Some(take("--tools-dir")?),
             other => return Err(format!("unknown argument: {other}")),
         }
         i += 1;
+    }
+    let mut mod_mode = constellation::normalize_mod_mode(&mod_flag)?;
+    let mut code_rate = String::new();
+    if modcod_explicit
+        && !modcod_flag.trim().is_empty()
+        && !modcod_flag.trim().eq_ignore_ascii_case("auto")
+    {
+        let (mc_mod, mc_rate) = constellation::parse_modcod(&modcod_flag)?;
+        if mod_explicit && mod_mode != "auto" && mod_mode != mc_mod {
+            return Err(format!(
+                "conflicting --mod {mod_mode} and --modcod {modcod_flag}"
+            ));
+        }
+        mod_mode = mc_mod;
+        code_rate = mc_rate;
     }
     let mut device = iio::parse_device(&device)?;
     if hackrf_flag {
@@ -131,6 +166,9 @@ fn run_live(args: &[String]) -> Result<(), String> {
     }
     if freq <= 0.0 {
         return Err("--freq must be > 0".to_string());
+    }
+    if symbol_rate < 0.0 || (symbol_rate > 0.0 && symbol_rate > rate) {
+        return Err("--symbol-rate must be 0 (auto) or in (0, --rate]".to_string());
     }
     let mut bw_hz = if bw == 0.0 { rate.min(40e6) } else { bw };
     if device == iio::DEVICE_HACKRF {
@@ -168,7 +206,16 @@ fn run_live(args: &[String]) -> Result<(), String> {
             }
         }
     };
-    let mut app = ui::App::new(cfg, dir, tb, stream, rate_explicit);
+    let mut app = ui::App::new(
+        cfg,
+        dir,
+        tb,
+        stream,
+        rate_explicit,
+        mod_mode,
+        code_rate,
+        symbol_rate,
+    );
     if let Some(e) = init_err {
         app.show_connect_error(e);
     }
@@ -243,17 +290,42 @@ fn run_compare(args: &[String]) -> Result<(), String> {
     println!("baseline: {base_name}\n");
     let header = format!(
         "{:<28} {:>9} {:>9} {:>7} {:>8} {:>8} {:>8} {:>8} {:>8} {:>7} {:>8} {:>8} {:>7} {:>12}",
-        "file", "Level", "Power", "SNR", "w3 MHz", "w6 MHz", "w10 MHz", "w20 MHz",
-        "OBW MHz", "R10", "dLevel", "dPower", "dSNR", "dR / Shape"
+        "file",
+        "Level",
+        "Power",
+        "SNR",
+        "w3 MHz",
+        "w6 MHz",
+        "w10 MHz",
+        "w20 MHz",
+        "OBW MHz",
+        "R10",
+        "dLevel",
+        "dPower",
+        "dSNR",
+        "dR / Shape"
     );
     println!("{header}");
     println!("{}", "-".repeat(header.len()));
     for e in &entries {
         let cmp = core::compare_shapes(&base.shape, &e.shape);
-        let r10 = cmp.other_r.map(|v| format!("{:.3}", v)).unwrap_or_else(|| "n/a".into());
-        let dr = cmp.delta_r.map(|v| format!("{:+.3}", v)).unwrap_or_else(|| "n/a".into());
-        let shape_d = cmp.shape_rms.map(|v| format!("{:.2}", v)).unwrap_or_else(|| "n/a".into());
-        let name = e.path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let r10 = cmp
+            .other_r
+            .map(|v| format!("{:.3}", v))
+            .unwrap_or_else(|| "n/a".into());
+        let dr = cmp
+            .delta_r
+            .map(|v| format!("{:+.3}", v))
+            .unwrap_or_else(|| "n/a".into());
+        let shape_d = cmp
+            .shape_rms
+            .map(|v| format!("{:.2}", v))
+            .unwrap_or_else(|| "n/a".into());
+        let name = e
+            .path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
         println!(
             "{:<28} {:>9.2} {:>9.2} {:>7.2} {:>8} {:>8} {:>8} {:>8} {:>8} {:>7} {:+8.2} {:+8.2} {:+8.2} {} / {}",
             truncate_name(&name, 28),
@@ -273,7 +345,9 @@ fn run_compare(args: &[String]) -> Result<(), String> {
             shape_d
         );
     }
-    println!("\nDelta columns are relative to the baseline; Shape is RMS spectral difference in dB.");
+    println!(
+        "\nDelta columns are relative to the baseline; Shape is RMS spectral difference in dB."
+    );
     Ok(())
 }
 

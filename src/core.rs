@@ -411,12 +411,19 @@ pub fn save_shape(path: &Path, s: &Shape) -> Result<(), String> {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
     }
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp = parent.join(format!(".antsdr-shape-{}-{}.tmp", std::process::id(), nanos));
+    let tmp = parent.join(format!(
+        ".antsdr-shape-{}-{}.tmp",
+        std::process::id(),
+        nanos
+    ));
     fs::write(&tmp, &data).map_err(|e| e.to_string())?;
     let res = fs::rename(&tmp, path).map_err(|e| e.to_string());
     if res.is_err() {
@@ -472,7 +479,11 @@ pub fn rolloff_idx(s: &Shape) -> Option<f64> {
 }
 
 fn norm_curve(s: &Shape) -> (Vec<f64>, Vec<f64>) {
-    let max_db = s.spectrum_db.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    let max_db = s
+        .spectrum_db
+        .iter()
+        .cloned()
+        .fold(f64::NEG_INFINITY, f64::max);
     let x = s
         .freq_offset_hz
         .iter()
@@ -570,9 +581,8 @@ mod tests {
             let h = if a <= (1.0 - alpha) * rs / 2.0 {
                 1.0
             } else if a <= (1.0 + alpha) * rs / 2.0 {
-                0.5 * (1.0 + (std::f64::consts::PI / (alpha * rs)
-                    * (a - (1.0 - alpha) * rs / 2.0))
-                    .cos())
+                0.5 * (1.0
+                    + (std::f64::consts::PI / (alpha * rs) * (a - (1.0 - alpha) * rs / 2.0)).cos())
             } else {
                 1e-8
             };

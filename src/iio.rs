@@ -14,8 +14,8 @@ pub const HACKRF_URI: &str = "hackrf";
 const IIO_BLOCK_BYTES: usize = BLOCK_SAMPLES * 4;
 const HACKRF_BLOCK_BYTES: usize = BLOCK_SAMPLES * 2;
 const HACKRF_FILTER_BWS: [f64; 16] = [
-    1.75e6, 2.5e6, 3.5e6, 5.0e6, 5.5e6, 6.0e6, 7.0e6, 8.0e6,
-    9.0e6, 10.0e6, 12.0e6, 14.0e6, 15.0e6, 20.0e6, 24.0e6, 28.0e6,
+    1.75e6, 2.5e6, 3.5e6, 5.0e6, 5.5e6, 6.0e6, 7.0e6, 8.0e6, 9.0e6, 10.0e6, 12.0e6, 14.0e6, 15.0e6,
+    20.0e6, 24.0e6, 28.0e6,
 ];
 
 #[derive(Clone)]
@@ -153,10 +153,16 @@ fn validate_hackrf_config(cfg: &RadioConfig) -> Result<(), String> {
         ));
     }
     if !(0.0..=40.0).contains(&cfg.lna_db) {
-        return Err(format!("HackRF LNA gain {:.1} dB out of range 0..40", cfg.lna_db));
+        return Err(format!(
+            "HackRF LNA gain {:.1} dB out of range 0..40",
+            cfg.lna_db
+        ));
     }
     if !(0.0..=62.0).contains(&cfg.vga_db) {
-        return Err(format!("HackRF VGA gain {:.1} dB out of range 0..62", cfg.vga_db));
+        return Err(format!(
+            "HackRF VGA gain {:.1} dB out of range 0..62",
+            cfg.vga_db
+        ));
     }
     resolve_tool("hackrf_transfer", cfg.tools_dir.as_deref())?;
     Ok(())
@@ -169,30 +175,65 @@ pub fn apply_device_config(cfg: &RadioConfig) -> Result<(), String> {
     let tool = resolve_tool("iio_attr", cfg.tools_dir.as_deref())?;
     let mut steps: Vec<Vec<String>> = vec![
         vec![
-            "-u".into(), cfg.uri.clone(), "-o".into(), "-c".into(), "ad9361-phy".into(),
-            "altvoltage0".into(), "frequency".into(), format!("{:.0}", cfg.center_hz),
+            "-u".into(),
+            cfg.uri.clone(),
+            "-o".into(),
+            "-c".into(),
+            "ad9361-phy".into(),
+            "altvoltage0".into(),
+            "frequency".into(),
+            format!("{:.0}", cfg.center_hz),
         ],
         vec![
-            "-u".into(), cfg.uri.clone(), "-i".into(), "-c".into(), "ad9361-phy".into(),
-            "voltage0".into(), "sampling_frequency".into(), format!("{:.0}", cfg.rate_hz),
+            "-u".into(),
+            cfg.uri.clone(),
+            "-i".into(),
+            "-c".into(),
+            "ad9361-phy".into(),
+            "voltage0".into(),
+            "sampling_frequency".into(),
+            format!("{:.0}", cfg.rate_hz),
         ],
         vec![
-            "-u".into(), cfg.uri.clone(), "-c".into(), "cf-ad9361-lpc".into(),
-            "voltage0".into(), "sampling_frequency".into(), format!("{:.0}", cfg.rate_hz),
+            "-u".into(),
+            cfg.uri.clone(),
+            "-c".into(),
+            "cf-ad9361-lpc".into(),
+            "voltage0".into(),
+            "sampling_frequency".into(),
+            format!("{:.0}", cfg.rate_hz),
         ],
         vec![
-            "-u".into(), cfg.uri.clone(), "-i".into(), "-c".into(), "ad9361-phy".into(),
-            "voltage0".into(), "rf_bandwidth".into(), format!("{:.0}", cfg.bw_hz),
+            "-u".into(),
+            cfg.uri.clone(),
+            "-i".into(),
+            "-c".into(),
+            "ad9361-phy".into(),
+            "voltage0".into(),
+            "rf_bandwidth".into(),
+            format!("{:.0}", cfg.bw_hz),
         ],
     ];
     if let Some(g) = cfg.gain_db {
         steps.push(vec![
-            "-u".into(), cfg.uri.clone(), "-i".into(), "-c".into(), "ad9361-phy".into(),
-            "voltage0".into(), "gain_control_mode".into(), "manual".into(),
+            "-u".into(),
+            cfg.uri.clone(),
+            "-i".into(),
+            "-c".into(),
+            "ad9361-phy".into(),
+            "voltage0".into(),
+            "gain_control_mode".into(),
+            "manual".into(),
         ]);
         steps.push(vec![
-            "-u".into(), cfg.uri.clone(), "-i".into(), "-c".into(), "ad9361-phy".into(),
-            "voltage0".into(), "hardwaregain".into(), format!("{g:.1}"),
+            "-u".into(),
+            cfg.uri.clone(),
+            "-i".into(),
+            "-c".into(),
+            "ad9361-phy".into(),
+            "voltage0".into(),
+            "hardwaregain".into(),
+            format!("{g:.1}"),
         ]);
     }
     for step in steps {
@@ -207,10 +248,57 @@ pub fn set_frequency(cfg: &RadioConfig, hz: f64) -> Result<(), String> {
     }
     let tool = resolve_tool("iio_attr", cfg.tools_dir.as_deref())?;
     let args: Vec<String> = vec![
-        "-u".into(), cfg.uri.clone(), "-o".into(), "-c".into(), "ad9361-phy".into(),
-        "altvoltage0".into(), "frequency".into(), format!("{hz:.0}"),
+        "-u".into(),
+        cfg.uri.clone(),
+        "-o".into(),
+        "-c".into(),
+        "ad9361-phy".into(),
+        "altvoltage0".into(),
+        "frequency".into(),
+        format!("{hz:.0}"),
     ];
     run_tool(&tool, &args)?;
+    Ok(())
+}
+
+pub fn set_gain(cfg: &RadioConfig) -> Result<(), String> {
+    if cfg.device == DEVICE_HACKRF {
+        return Err("HackRF gain applies by restarting the stream".to_string());
+    }
+    let tool = resolve_tool("iio_attr", cfg.tools_dir.as_deref())?;
+    let mode = if cfg.gain_db.is_some() {
+        "manual"
+    } else {
+        "slow_attack"
+    };
+    run_tool(
+        &tool,
+        &[
+            "-u".into(),
+            cfg.uri.clone(),
+            "-i".into(),
+            "-c".into(),
+            "ad9361-phy".into(),
+            "voltage0".into(),
+            "gain_control_mode".into(),
+            mode.into(),
+        ],
+    )?;
+    if let Some(g) = cfg.gain_db {
+        run_tool(
+            &tool,
+            &[
+                "-u".into(),
+                cfg.uri.clone(),
+                "-i".into(),
+                "-c".into(),
+                "ad9361-phy".into(),
+                "voltage0".into(),
+                "hardwaregain".into(),
+                format!("{g:.1}"),
+            ],
+        )?;
+    }
     Ok(())
 }
 
@@ -322,20 +410,14 @@ fn start_process_stream(
                     inner.seq += 1;
                 }
                 Err(e) => {
-                    let detail = stderr_thread
-                        .join()
-                        .unwrap_or_default()
-                        .trim()
-                        .to_string();
+                    let detail = stderr_thread.join().unwrap_or_default().trim().to_string();
                     let msg = if detail.is_empty() {
                         e.to_string()
                     } else {
                         detail
                     };
                     let mut inner = shared2.inner.lock().unwrap();
-                    inner.err = Some(format!(
-                        "IQ stream stopped / поток остановлен: {msg}"
-                    ));
+                    inner.err = Some(format!("IQ stream stopped / поток остановлен: {msg}"));
                     break;
                 }
             }
@@ -347,8 +429,15 @@ fn start_process_stream(
 fn start_antsdr_stream(cfg: &RadioConfig) -> Result<Stream, String> {
     let tool = resolve_tool("iio_readdev", cfg.tools_dir.as_deref())?;
     let args: Vec<String> = [
-        "-u", &cfg.uri, "-b", "65536", "-s", "0",
-        "cf-ad9361-lpc", "voltage0", "voltage1",
+        "-u",
+        &cfg.uri,
+        "-b",
+        "65536",
+        "-s",
+        "0",
+        "cf-ad9361-lpc",
+        "voltage0",
+        "voltage1",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -360,13 +449,20 @@ fn start_hackrf_stream(cfg: &RadioConfig) -> Result<Stream, String> {
     validate_hackrf_config(cfg)?;
     let tool = resolve_tool("hackrf_transfer", cfg.tools_dir.as_deref())?;
     let args: Vec<String> = vec![
-        "-r".into(), "-".into(),
-        "-f".into(), format!("{:.0}", cfg.center_hz),
-        "-s".into(), format!("{:.0}", cfg.rate_hz),
-        "-l".into(), format!("{:.0}", cfg.lna_db),
-        "-g".into(), format!("{:.0}", cfg.vga_db),
-        "-a".into(), if cfg.amp { "1".into() } else { "0".into() },
-        "-b".into(), format!("{:.0}", nearest_hackrf_bw(cfg.bw_hz)),
+        "-r".into(),
+        "-".into(),
+        "-f".into(),
+        format!("{:.0}", cfg.center_hz),
+        "-s".into(),
+        format!("{:.0}", cfg.rate_hz),
+        "-l".into(),
+        format!("{:.0}", cfg.lna_db),
+        "-g".into(),
+        format!("{:.0}", cfg.vga_db),
+        "-a".into(),
+        if cfg.amp { "1".into() } else { "0".into() },
+        "-b".into(),
+        format!("{:.0}", nearest_hackrf_bw(cfg.bw_hz)),
     ];
     let mut last_err = None;
     for _ in 0..3 {

@@ -1,10 +1,14 @@
+use crate::constellation::{
+    CODE_RATE_LIST, Constellation, MODULATION_MODES, analyze_constellation,
+    constellation_modcod_text, mod_order, psk_name,
+};
 use crate::core::{
-    compare_shapes, list_shapes, normalize_uri, save_shape, shape_diff_curve, Analysis, Analyzer,
-    SampleFormat, ShapeEntry, FFT_SIZE, USB_URI,
+    Analysis, Analyzer, FFT_SIZE, SampleFormat, ShapeEntry, USB_URI, compare_shapes, list_shapes,
+    normalize_uri, save_shape, shape_diff_curve,
 };
 use crate::iio::{
-    apply_device_config, detect_hackrf, nearest_hackrf_bw, set_frequency, start_stream,
-    RadioConfig, SharedBlock, Stream, DEVICE_ANTSDR, DEVICE_HACKRF, HACKRF_URI,
+    DEVICE_ANTSDR, DEVICE_HACKRF, HACKRF_URI, RadioConfig, SharedBlock, Stream,
+    apply_device_config, detect_hackrf, nearest_hackrf_bw, set_frequency, set_gain, start_stream,
 };
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::style::{Color, Modifier, Style};
@@ -18,6 +22,7 @@ use std::time::{Duration, Instant};
 enum ViewMode {
     Live,
     Compare,
+    Constellation,
 }
 
 #[derive(Clone)]
@@ -44,17 +49,30 @@ pub struct App {
     lna_db: f64,
     vga_db: f64,
     amp: bool,
+    mod_mode: String,
+    code_rate: String,
+    symbol_rate_hz: f64,
     shared: Option<std::sync::Arc<SharedBlock>>,
     analyzer: Analyzer,
     raw_buf: Vec<u8>,
     last_seq: u64,
     analysis: Option<Analysis>,
+    constellation: Option<Constellation>,
     stream_err: Option<String>,
     status: String,
     status_err: bool,
     mode: ViewMode,
     show_legend: bool,
     editing_conn: bool,
+    selecting_cons: bool,
+    editing_gain: bool,
+    gain_sel: usize,
+    orig_gain_db: Option<f64>,
+    orig_lna_db: f64,
+    orig_vga_db: f64,
+    orig_amp: bool,
+    cons_menu_rate: bool,
+    cons_menu_sel: usize,
     conn_manual: bool,
     conn_items: Vec<ConnItem>,
     conn_sel: usize,
@@ -73,6 +91,9 @@ impl App {
         track_bw_hz: f64,
         stream: Option<Stream>,
         rate_explicit: bool,
+        mod_mode: String,
+        code_rate: String,
+        symbol_rate_hz: f64,
     ) -> Self {
         let shared = stream.as_ref().map(|s| s.shared());
         Self {
@@ -90,17 +111,30 @@ impl App {
             lna_db: cfg.lna_db,
             vga_db: cfg.vga_db,
             amp: cfg.amp,
+            mod_mode,
+            code_rate,
+            symbol_rate_hz,
             shared,
             analyzer: Analyzer::new(FFT_SIZE),
             raw_buf: Vec::new(),
             last_seq: 0,
             analysis: None,
+            constellation: None,
             stream_err: None,
             status: "starting... / запуск...".to_string(),
             status_err: false,
             mode: ViewMode::Live,
             show_legend: false,
             editing_conn: false,
+            selecting_cons: false,
+            editing_gain: false,
+            gain_sel: 0,
+            orig_gain_db: None,
+            orig_lna_db: 0.0,
+            orig_vga_db: 0.0,
+            orig_amp: false,
+            cons_menu_rate: false,
+            cons_menu_sel: 0,
             conn_manual: false,
             conn_items: Vec::new(),
             conn_sel: 0,
@@ -164,9 +198,8 @@ impl App {
                 manual: false,
             },
         ];
-        let known = self.device == DEVICE_HACKRF
-            || self.uri == "ip:192.168.1.10"
-            || self.uri == USB_URI;
+        let known =
+            self.device == DEVICE_HACKRF || self.uri == "ip:192.168.1.10" || self.uri == USB_URI;
         if self.device == DEVICE_ANTSDR && !self.uri.is_empty() && !known {
             items.push(ConnItem {
                 label: format!("ANTSDR custom / текущий: {}", self.uri),
@@ -238,7 +271,7 @@ impl App {
             self.stream_err = Some(e.clone());
             self.set_status(e, true);
         }
-        if self.mode != ViewMode::Live {
+        if self.mode == ViewMode::Compare {
             self.last_seq = seq;
             return;
         }
@@ -246,13 +279,39 @@ impl App {
             return;
         }
         self.last_seq = seq;
+        if self.mode == ViewMode::Constellation {
+            match analyze_constellation(
+                &self.raw_buf,
+                self.rate_hz,
+                self.sample_format(),
+                &self.mod_mode,
+                self.symbol_rate_hz,
+            ) {
+                Ok(c) => {
+                    self.constellation = Some(c);
+                    if self.status.starts_with("starting") {
+                        self.status = "constellation / созвездие".to_string();
+                        self.status_err = false;
+                    }
+                    if let Some(e) = &self.stream_err {
+                        self.status = e.clone();
+                        self.status_err = true;
+                    }
+                }
+                Err(e) => {
+                    self.constellation = None;
+                    self.status = e;
+                    self.status_err = true;
+                }
+            }
+            return;
+        }
         match self.analyzer.analyze_raw(
             &self.raw_buf,
             self.rate_hz,
             self.track_bw_hz,
             self.sample_format(),
-        )
-        {
+        ) {
             Ok(an) => {
                 self.analysis = Some(an);
                 if self.status.starts_with("starting") {
@@ -281,7 +340,10 @@ impl App {
         }
         idx = ((idx as i32 + dir).rem_euclid(steps.len() as i32)) as usize;
         self.step_hz = steps[idx];
-        self.set_status(format!("tuning step / шаг: {}", tune_step_label(self.step_hz)), false);
+        self.set_status(
+            format!("tuning step / шаг: {}", tune_step_label(self.step_hz)),
+            false,
+        );
     }
 
     fn tune(&mut self, delta: f64) {
@@ -305,12 +367,14 @@ impl App {
                     self._stream = Some(s);
                     self.center_hz = new_hz;
                     self.analysis = None;
+                    self.constellation = None;
                     self.last_seq = 0;
                     self.stream_err = None;
                     self.set_status(format!("center / центр: {:.6} MHz", new_hz / 1e6), false);
                 }
                 Err(e) => {
                     self.analysis = None;
+                    self.constellation = None;
                     self.last_seq = 0;
                     self.set_status(format!("tune failed / ошибка настройки: {e}"), true);
                 }
@@ -323,6 +387,7 @@ impl App {
         }
         self.center_hz = new_hz;
         self.analysis = None;
+        self.constellation = None;
         self.last_seq = 0;
         self.set_status(format!("center / центр: {:.6} MHz", new_hz / 1e6), false);
     }
@@ -332,6 +397,7 @@ impl App {
         let bw = (self.track_bw_hz + delta).clamp(500e3, max_bw);
         self.track_bw_hz = bw;
         self.analysis = None;
+        self.constellation = None;
         self.last_seq = 0;
         self.set_status(format!("tracking BW / полоса: {:.3} MHz", bw / 1e6), false);
     }
@@ -435,6 +501,7 @@ impl App {
                     self.track_bw_hz = self.rate_hz;
                 }
                 self.analysis = None;
+                self.constellation = None;
                 self.last_seq = 0;
                 self.stream_err = None;
                 self.editing_conn = false;
@@ -449,12 +516,142 @@ impl App {
         }
     }
 
+    fn open_gain_dialog(&mut self) {
+        self.editing_gain = true;
+        self.gain_sel = 0;
+        self.orig_gain_db = self.gain_db;
+        self.orig_lna_db = self.lna_db;
+        self.orig_vga_db = self.vga_db;
+        self.orig_amp = self.amp;
+        self.set_status("gain settings / настройки усиления", false);
+    }
+
+    fn restore_gain(&mut self) {
+        self.gain_db = self.orig_gain_db;
+        self.lna_db = self.orig_lna_db;
+        self.vga_db = self.orig_vga_db;
+        self.amp = self.orig_amp;
+    }
+
+    fn gain_rows(&self) -> usize {
+        if self.device == DEVICE_HACKRF { 3 } else { 1 }
+    }
+
+    fn reset_gain_defaults(&mut self) {
+        if self.device == DEVICE_HACKRF {
+            self.lna_db = 0.0;
+            self.vga_db = 0.0;
+            self.amp = false;
+        } else {
+            self.gain_db = None;
+        }
+    }
+
+    fn adjust_gain(&mut self, dir: i32) {
+        if self.device == DEVICE_HACKRF {
+            match self.gain_sel {
+                0 => self.lna_db = (self.lna_db + dir as f64 * 8.0).clamp(0.0, 40.0),
+                1 => self.vga_db = (self.vga_db + dir as f64 * 2.0).clamp(0.0, 62.0),
+                _ => self.amp = !self.amp,
+            }
+            return;
+        }
+        let cur = self.gain_db.unwrap_or(20.0) + dir as f64;
+        self.gain_db = Some(cur.clamp(0.0, 73.0));
+    }
+
+    fn apply_gain(&mut self) {
+        if self.device == DEVICE_HACKRF {
+            if self._stream.is_some() {
+                let cfg = self.config();
+                self._stream = None;
+                match start_stream(&cfg) {
+                    Ok(s) => {
+                        let shared = s.shared();
+                        self.shared = Some(shared);
+                        self._stream = Some(s);
+                        self.analysis = None;
+                        self.constellation = None;
+                        self.last_seq = 0;
+                        self.stream_err = None;
+                    }
+                    Err(e) => {
+                        self.analysis = None;
+                        self.constellation = None;
+                        self.last_seq = 0;
+                        self.editing_gain = false;
+                        self.set_status(format!("gain failed / ошибка усиления: {e}"), true);
+                        return;
+                    }
+                }
+            }
+        } else {
+            if let Err(e) = set_gain(&self.config()) {
+                self.set_status(format!("gain failed / ошибка усиления: {e}"), true);
+                return;
+            }
+            self.analysis = None;
+            self.constellation = None;
+            self.last_seq = 0;
+            self.stream_err = None;
+        }
+        self.editing_gain = false;
+        self.set_status("gain applied / усиление применено", false);
+    }
+
+    fn handle_gain_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.restore_gain();
+                self.editing_gain = false;
+                self.set_status("gain cancelled / изменение усиления отменено", false);
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                if self.gain_sel > 0 {
+                    self.gain_sel -= 1;
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if self.gain_sel + 1 < self.gain_rows() {
+                    self.gain_sel += 1;
+                }
+            }
+            KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('-') | KeyCode::Char('_') => {
+                self.adjust_gain(-1);
+            }
+            KeyCode::Right | KeyCode::Char('l') | KeyCode::Char('+') | KeyCode::Char('=') => {
+                self.adjust_gain(1);
+            }
+            KeyCode::Char(' ') => {
+                if self.device == DEVICE_HACKRF && self.gain_sel == 2 {
+                    self.amp = !self.amp;
+                } else {
+                    self.adjust_gain(1);
+                }
+            }
+            KeyCode::Char('a') => {
+                if self.device == DEVICE_ANTSDR {
+                    self.gain_db = None;
+                }
+            }
+            KeyCode::Char('d') => self.reset_gain_defaults(),
+            KeyCode::Enter => self.apply_gain(),
+            _ => {}
+        }
+    }
+
     fn reload_shapes(&mut self) {
         self.shapes = list_shapes(&self.dir);
         if self.shapes.is_empty() {
             self.sel = 0;
             self.base = 0;
-            self.set_status(format!("no saved shapes / нет сохранённых форм в {}", self.dir.display()), true);
+            self.set_status(
+                format!(
+                    "no saved shapes / нет сохранённых форм в {}",
+                    self.dir.display()
+                ),
+                true,
+            );
             return;
         }
         if self.sel >= self.shapes.len() {
@@ -524,10 +721,7 @@ impl App {
                         if it.manual {
                             self.conn_manual = true;
                             self.uri_input = self.uri.clone();
-                            self.set_status(
-                                "manual IP / URI (Enter — connect, Esc — back)",
-                                false,
-                            );
+                            self.set_status("manual IP / URI (Enter — connect, Esc — back)", false);
                         } else {
                             self.connect_device(&it.device, &it.uri);
                         }
@@ -541,6 +735,51 @@ impl App {
                 KeyCode::Char('r') => {
                     self.load_connections(true);
                     self.set_status("connections rescanned / поиск выполнен", false);
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.editing_gain {
+            self.handle_gain_key(key);
+            return;
+        }
+        if self.selecting_cons {
+            let count = if self.cons_menu_rate {
+                CODE_RATE_LIST.len()
+            } else {
+                MODULATION_MODES.len()
+            };
+            match key.code {
+                KeyCode::Esc => {
+                    self.selecting_cons = false;
+                    self.set_status("selection cancelled / выбор отменён", false);
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if self.cons_menu_sel > 0 {
+                        self.cons_menu_sel -= 1;
+                    }
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if self.cons_menu_sel + 1 < count {
+                        self.cons_menu_sel += 1;
+                    }
+                }
+                KeyCode::Enter => {
+                    if self.cons_menu_rate {
+                        if let Some(rate) = CODE_RATE_LIST.get(self.cons_menu_sel) {
+                            self.code_rate = (*rate).to_string();
+                        }
+                    } else if let Some(mode) = MODULATION_MODES.get(self.cons_menu_sel) {
+                        self.mod_mode = (*mode).to_string();
+                    }
+                    self.selecting_cons = false;
+                    self.constellation = None;
+                    self.last_seq = 0;
+                    self.set_status(
+                        "constellation settings applied / настройки созвездия применены",
+                        false,
+                    );
                 }
                 _ => {}
             }
@@ -560,6 +799,21 @@ impl App {
             }
             return;
         }
+        if key.code == KeyCode::Char('g') {
+            self.open_gain_dialog();
+            return;
+        }
+        if key.code == KeyCode::Char('p') {
+            if self.mode == ViewMode::Constellation {
+                self.mode = ViewMode::Live;
+                self.set_status("live view / спектр", false);
+            } else {
+                self.mode = ViewMode::Constellation;
+                self.last_seq = 0;
+                self.set_status("constellation view / созвездие", false);
+            }
+            return;
+        }
         if key.code == KeyCode::Tab {
             if self.mode == ViewMode::Live {
                 self.mode = ViewMode::Compare;
@@ -573,8 +827,57 @@ impl App {
         }
         if self.mode == ViewMode::Live {
             self.handle_live_key(key);
+        } else if self.mode == ViewMode::Constellation {
+            self.handle_constellation_key(key);
         } else {
             self.handle_compare_key(key);
+        }
+    }
+
+    fn handle_constellation_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('1') => {
+                self.step_hz = 1e3;
+                self.set_status("tuning step / шаг: 1 kHz", false);
+            }
+            KeyCode::Char('2') => {
+                self.step_hz = 1e6;
+                self.set_status("tuning step / шаг: 1 MHz", false);
+            }
+            KeyCode::Char('3') => {
+                self.step_hz = 10e6;
+                self.set_status("tuning step / шаг: 10 MHz", false);
+            }
+            KeyCode::Left | KeyCode::Char('h') => self.tune(-self.step_hz),
+            KeyCode::Right | KeyCode::Char('l') => self.tune(self.step_hz),
+            KeyCode::Up => self.cycle_step(1),
+            KeyCode::Down => self.cycle_step(-1),
+            KeyCode::Char('m') => {
+                self.selecting_cons = true;
+                self.cons_menu_rate = false;
+                self.cons_menu_sel = MODULATION_MODES
+                    .iter()
+                    .position(|&m| m == self.mod_mode)
+                    .unwrap_or(0);
+                self.set_status("select modulation / выберите модуляцию", false);
+            }
+            KeyCode::Char('k') => {
+                self.selecting_cons = true;
+                self.cons_menu_rate = true;
+                self.cons_menu_sel = CODE_RATE_LIST
+                    .iter()
+                    .position(|&r| r == self.code_rate)
+                    .unwrap_or(0);
+                self.set_status("select FEC code rate / выберите код-рейт", false);
+            }
+            KeyCode::Char('c') => {
+                self.open_connect_dialog();
+                self.set_status("select connection / выберите подключение", false);
+            }
+            KeyCode::Char('u') => {
+                self.connect_input(USB_URI);
+            }
+            _ => {}
         }
     }
 
@@ -639,7 +942,10 @@ impl App {
             }
             KeyCode::Char('r') => {
                 self.reload_shapes();
-                self.set_status(format!("loaded / загружено {} shapes / форм", self.shapes.len()), false);
+                self.set_status(
+                    format!("loaded / загружено {} shapes / форм", self.shapes.len()),
+                    false,
+                );
             }
             _ => {}
         }
@@ -675,10 +981,16 @@ fn draw(frame: &mut Frame, app: &App) {
     let area = frame.area();
     let lines = if app.editing_conn {
         render_connect(app, area.width as usize, area.height as usize)
+    } else if app.editing_gain {
+        render_gain(app, area.width as usize, area.height as usize)
+    } else if app.selecting_cons {
+        render_cons_menu(app, area.width as usize, area.height as usize)
     } else if app.show_legend {
         render_legend(area.width as usize, area.height as usize)
     } else if app.mode == ViewMode::Live {
         render_live(app, area.width as usize, area.height as usize)
+    } else if app.mode == ViewMode::Constellation {
+        render_constellation_view(app, area.width as usize, area.height as usize)
     } else {
         render_compare(app, area.width as usize, area.height as usize)
     };
@@ -693,13 +1005,19 @@ fn dim_style() -> Style {
     Style::default().fg(Color::Indexed(244))
 }
 fn accent_style() -> Style {
-    Style::default().fg(Color::Indexed(81)).add_modifier(Modifier::BOLD)
+    Style::default()
+        .fg(Color::Indexed(81))
+        .add_modifier(Modifier::BOLD)
 }
 fn good_style() -> Style {
-    Style::default().fg(Color::Indexed(78)).add_modifier(Modifier::BOLD)
+    Style::default()
+        .fg(Color::Indexed(78))
+        .add_modifier(Modifier::BOLD)
 }
 fn bad_style() -> Style {
-    Style::default().fg(Color::Indexed(203)).add_modifier(Modifier::BOLD)
+    Style::default()
+        .fg(Color::Indexed(203))
+        .add_modifier(Modifier::BOLD)
 }
 fn sel_style() -> Style {
     Style::default()
@@ -708,7 +1026,9 @@ fn sel_style() -> Style {
         .add_modifier(Modifier::BOLD)
 }
 fn base_style() -> Style {
-    Style::default().fg(Color::Indexed(120)).add_modifier(Modifier::BOLD)
+    Style::default()
+        .fg(Color::Indexed(120))
+        .add_modifier(Modifier::BOLD)
 }
 
 fn line_styled(s: impl Into<String>, style: Style) -> Line<'static> {
@@ -724,7 +1044,12 @@ fn frame_box(title: &str, body: Vec<Line<'static>>, width: usize) -> Vec<Line<'s
     let mut out = Vec::with_capacity(body.len() + 2);
     out.push(Line::from(vec![
         Span::styled("╭─ ", border_style()),
-        Span::styled(title_text, Style::default().fg(Color::Indexed(255)).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            title_text,
+            Style::default()
+                .fg(Color::Indexed(255))
+                .add_modifier(Modifier::BOLD),
+        ),
         Span::styled(format!(" {}╮", "─".repeat(fill)), border_style()),
     ]));
     for l in body {
@@ -852,7 +1177,12 @@ fn render_spectrum(
             }
         }
     }
-    let colors = [Color::Indexed(63), Color::Indexed(51), Color::Indexed(46), Color::Indexed(220)];
+    let colors = [
+        Color::Indexed(63),
+        Color::Indexed(51),
+        Color::Indexed(46),
+        Color::Indexed(220),
+    ];
     let mut lines = Vec::with_capacity(inner_h + 1);
     for r in 0..inner_h {
         let from_bottom = inner_h - 1 - r;
@@ -885,7 +1215,12 @@ fn render_spectrum(
     lines
 }
 
-fn render_diff_chart(xs: &[f64], diff: &[f64], inner_w: usize, mut inner_h: usize) -> Vec<Line<'static>> {
+fn render_diff_chart(
+    xs: &[f64],
+    diff: &[f64],
+    inner_w: usize,
+    mut inner_h: usize,
+) -> Vec<Line<'static>> {
     let margin = 7usize;
     if inner_w <= margin + 10 {
         return vec![Line::from("terminal too small")];
@@ -1031,9 +1366,7 @@ fn render_connect(app: &App, width: usize, height: usize) -> Vec<Line<'static>> 
             Line::from("Enter — connect/подключиться   Esc — back/назад"),
             Line::from("Ctrl+U — clear/очистить   Backspace — удалить символ"),
             Line::default(),
-            Line::from(
-                "hackrf — HackRF USB; Ethernet: ip:192.168.1.10; USB RNDIS: ip:192.168.2.1",
-            ),
+            Line::from("hackrf — HackRF USB; Ethernet: ip:192.168.1.10; USB RNDIS: ip:192.168.2.1"),
             Line::from("Можно ввести голый IP: 192.168.1.10 → ip:192.168.1.10"),
         ];
         let mut lines = frame_box("CONNECT / ПОДКЛЮЧЕНИЕ — MANUAL / ВРУЧНУЮ", body, w);
@@ -1079,39 +1412,162 @@ fn render_connect(app: &App, width: usize, height: usize) -> Vec<Line<'static>> 
     lines
 }
 
+fn render_gain(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
+    let w = width.max(24);
+    let hackrf = app.device == DEVICE_HACKRF;
+    let title = if hackrf {
+        "GAIN / УСИЛЕНИЕ — HACKRF ONE"
+    } else {
+        "GAIN / УСИЛЕНИЕ — ANTSDR E310"
+    };
+    let device = if hackrf {
+        "HackRF USB".to_string()
+    } else {
+        format!("ANTSDR E310 ({})", app.uri)
+    };
+    let mut body = vec![
+        line_styled(format!("Device/Устр.: {device}"), dim_style()),
+        Line::default(),
+    ];
+    let mut footer = "↑/↓ select/выбор  ←/→ change/изм.  a auto/авто  d defaults/умолч.  Enter apply/прим.  Esc cancel/отм.";
+    if hackrf {
+        let amp = if app.amp {
+            "on / вкл"
+        } else {
+            "off / выкл"
+        };
+        let rows = [
+            format!("LNA/МШУ: {:.0} dB (0..40, step/шаг 8)", app.lna_db),
+            format!("VGA/ПЧ: {:.0} dB (0..62, step/шаг 2)", app.vga_db),
+            format!("AMP/УМ: {amp}"),
+        ];
+        for (i, row) in rows.iter().enumerate() {
+            if i == app.gain_sel {
+                body.push(line_styled(format!("> {row}"), accent_style()));
+            } else {
+                body.push(Line::from(format!("  {row}")));
+            }
+        }
+        body.push(Line::default());
+        body.push(Line::from(
+            "Applying restarts the HackRF stream / при применении поток HackRF перезапускается.",
+        ));
+        body.push(Line::from(
+            "Defaults are 0 dB to avoid clipping on strong direct input / по умолчанию 0 дБ для сильного входа без клиппинга.",
+        ));
+        body.push(Line::from(
+            "d resets defaults (LNA 0 / VGA 0 / AMP off) / сброс к значениям по умолчанию.",
+        ));
+        footer = "↑/↓ select/выбор  ←/→ change/изм.  d defaults/умолч.  Enter apply/прим.  Esc cancel/отм.";
+    } else {
+        let val = match app.gain_db {
+            Some(v) => format!("{v:.1} dB (manual/вручную)"),
+            None => "auto / авто (default/по умолчанию)".to_string(),
+        };
+        let row = format!("RX Gain/Усиление: {val}");
+        if app.gain_sel == 0 {
+            body.push(line_styled(format!("> {row}"), accent_style()));
+        } else {
+            body.push(Line::from(format!("  {row}")));
+        }
+        body.push(Line::default());
+        body.push(Line::from(
+            "AD9361 single RX gain / единое усиление приёма AD9361: 0..73 dB, step/шаг 1 dB.",
+        ));
+        body.push(Line::from(
+            "a restores automatic gain / возвращает автоматическое усиление.",
+        ));
+        body.push(Line::from(
+            "d resets defaults (auto) / сброс к значению по умолчанию.",
+        ));
+    }
+    let mut lines = frame_box(title, body, w);
+    lines.push(line_styled(footer, dim_style()));
+    lines.truncate(height);
+    lines
+}
+
 fn render_legend(width: usize, height: usize) -> Vec<Line<'static>> {
     let w = width.max(24);
     let body = vec![
         line_styled("СОСТОЯНИЕ / STATE", accent_style()),
-        Line::from("  ● streaming / поток   ◌ waiting for IQ / ждём IQ   ● STREAM ERROR / ошибка потока"),
-        Line::from("  Center/Центр, Step/Шаг ←/→; TrackBW/Полоса — полоса анализа; Rate/Gain — АЦП/усил."),
+        Line::from(
+            "  ● streaming / поток   ◌ waiting for IQ / ждём IQ   ● STREAM ERROR / ошибка потока",
+        ),
+        Line::from(
+            "  Center/Центр, Step/Шаг ←/→; TrackBW/Полоса — полоса анализа; Rate/Gain — АЦП/усил.",
+        ),
         Line::default(),
         line_styled("ПОДКЛЮЧЕНИЕ / CONNECTION", accent_style()),
-        Line::from("  Без аргументов автоматически ищется HackRF USB; иначе ANTSDR ip:192.168.1.10."),
-        Line::from("  c — меню подключения: ↑/↓ выбор, Enter подключить, e ввести IP/URI, r повторный поиск"),
-        Line::from("  Пункты: HackRF USB, ANTSDR Ethernet ip:192.168.1.10, USB RNDIS ip:192.168.2.1, Manual"),
-        Line::from("  u — сразу USB RNDIS ANTSDR; Запуск HackRF: --device hackrf / --hackrf [--amp]"),
+        Line::from(
+            "  Без аргументов автоматически ищется HackRF USB; иначе ANTSDR ip:192.168.1.10.",
+        ),
+        Line::from(
+            "  c — меню подключения: ↑/↓ выбор, Enter подключить, e ввести IP/URI, r повторный поиск",
+        ),
+        Line::from(
+            "  Пункты: HackRF USB, ANTSDR Ethernet ip:192.168.1.10, USB RNDIS ip:192.168.2.1, Manual",
+        ),
+        Line::from(
+            "  u — сразу USB RNDIS ANTSDR; Запуск HackRF: --device hackrf / --hackrf [--amp]",
+        ),
+        Line::from("  g — меню усиления: HackRF LNA/VGA/AMP; ANTSDR RX Gain / gain menu"),
         Line::default(),
         line_styled("МЕТРИКИ / METRICS", accent_style()),
-        Line::from("  Level/Уровень — peak PSD/пиковая плотность, dBFS/Hz; Noise/Шум — шумовой пол, dBFS/Hz"),
-        Line::from("  Power/Мощность — мощность в TrackBW без шума, dBFS; SNR/ОСШ — пик над шумом, дБ"),
-        Line::from("  w-3dB..w-20dB — ширина на -3/-6/-10/-20 дБ от вершины, MHz; n/a — ниже шума/no data"),
+        Line::from(
+            "  Level/Уровень — peak PSD/пиковая плотность, dBFS/Hz; Noise/Шум — шумовой пол, dBFS/Hz",
+        ),
+        Line::from(
+            "  Power/Мощность — мощность в TrackBW без шума, dBFS; SNR/ОСШ — пик над шумом, дБ",
+        ),
+        Line::from(
+            "  w-3dB..w-20dB — ширина на -3/-6/-10/-20 дБ от вершины, MHz; n/a — ниже шума/no data",
+        ),
         Line::from("  OBW99 — полоса с 99% мощности / occupied BW 99%, MHz"),
-        Line::from("  R10 — w-10dB / w-3dB; растёт с rolloff / grows with rolloff; n/a — нет данных"),
+        Line::from(
+            "  R10 — w-10dB / w-3dB; растёт с rolloff / grows with rolloff; n/a — нет данных",
+        ),
         Line::default(),
         line_styled("СРАВНЕНИЕ / COMPARE  (Tab)", accent_style()),
-        Line::from("  * имя/baseline; подсветка/selected; ↑/↓ выбор/select; Enter/b — база/baseline"),
+        Line::from(
+            "  * имя/baseline; подсветка/selected; ↑/↓ выбор/select; Enter/b — база/baseline",
+        ),
         Line::from("  dLevel/dPower/dSNR — разница с базой / delta vs baseline, дБ/dB"),
         Line::from("  dR — разница R10; ShapeΔ — RMS разницы формы / shape RMS difference, дБ/dB"),
-        Line::from("  график/chart — выбранный − базовый / selected − baseline; оранжевый вверх/синий вниз"),
+        Line::from(
+            "  график/chart — выбранный − базовый / selected − baseline; оранжевый вверх/синий вниз",
+        ),
+        Line::default(),
+        line_styled("СОЗВЕЗДИЕ / CONSTELLATION  (p)", accent_style()),
+        Line::from(
+            "  p — звезда/constellation; m — меню модуляции / modulation menu (AUTO/BPSK/QPSK/8PSK)",
+        ),
+        Line::from(
+            "  k — меню код-рейта / FEC code-rate menu (? → 1/4 → 1/3 → 2/5 → 1/2 → 2/3 → 3/4 → 4/5 → 5/6 → 8/9 → 9/10)",
+        ),
+        Line::from(
+            "  точки/points — I/Q символов (RMS=1); EVM — ошибка; AUTO — автоопределение порядка PSK",
+        ),
+        Line::from(
+            "  Код-рейт из созвездия не определяется; задайте вручную (k / --modcod, напр. qpsk-1/4)",
+        ),
         Line::default(),
         line_styled("КЛАВИШИ / KEYS", accent_style()),
-        Line::from("  ←/→ h/l — частота/tune; ↑/↓ — шаг/step (live) / выбор/select (compare); -/+ — BW"),
-        Line::from("  s — сохранить/save; Tab — live↔compare; r — обновить/reload; ? — легенда/legend"),
-        Line::from("  Esc — закрыть/close; q — выход/quit"),
+        Line::from(
+            "  ←/→ h/l — частота/tune; ↑/↓ — шаг/step (live) / выбор/select (compare); -/+ — BW",
+        ),
+        Line::from(
+            "  s — сохранить/save; p — созвездие/constellation; Tab — live↔compare; g — усиление/gain",
+        ),
+        Line::from(
+            "  r — обновить/reload; ? — легенда/legend; Esc — закрыть/close; q — выход/quit",
+        ),
     ];
     let mut lines = frame_box("ЛЕГЕНДА / LEGEND — МЕТРИКИ И ОБОЗНАЧЕНИЯ", body, w);
-    lines.push(line_styled("? / Esc close legend / закрыть легенду   q quit / выход", dim_style()));
+    lines.push(line_styled(
+        "? / Esc close legend / закрыть легенду   q quit / выход",
+        dim_style(),
+    ));
     lines.truncate(height);
     lines
 }
@@ -1197,13 +1653,24 @@ fn render_live(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
         "ANTSDR E310"
     };
     let mut lines = Vec::new();
-    lines.extend(frame_box(&format!("{title}  ·  LIVE SPECTRUM / СПЕКТР"), header, w));
     lines.extend(frame_box(
-        &format!("SPECTRUM/СПЕКТР  ±{:.3} MHz  (dB rel. peak/отн. пика)", app.track_bw_hz / 2e6),
+        &format!("{title}  ·  LIVE SPECTRUM / СПЕКТР"),
+        header,
+        w,
+    ));
+    lines.extend(frame_box(
+        &format!(
+            "SPECTRUM/СПЕКТР  ±{:.3} MHz  (dB rel. peak/отн. пика)",
+            app.track_bw_hz / 2e6
+        ),
         chart_body,
         w,
     ));
-    lines.extend(frame_box("METRICS / МЕТРИКИ  (? = legend/легенда)", metric_lines, w));
+    lines.extend(frame_box(
+        "METRICS / МЕТРИКИ  (? = legend/легенда)",
+        metric_lines,
+        w,
+    ));
     let status_style = if app.status_err {
         bad_style()
     } else if app.status.starts_with("saved") {
@@ -1217,7 +1684,280 @@ fn render_live(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
         dim_style(),
     ));
     lines.push(line_styled(
-        "s save/сохранить  c connect/подкл (menu)  u USB  Tab compare/сравнить  ? legend/легенда  q quit/выход",
+        "s save/сохранить  c connect/подкл  u USB  g gain/усил.  p constellation/созвездие  Tab compare/сравнить  ? legend/легенда  q quit/выход",
+        dim_style(),
+    ));
+    lines.truncate(height);
+    lines
+}
+
+fn render_cons_menu(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
+    let w = width.max(24);
+    let (title, current) = if app.cons_menu_rate {
+        let current = if app.code_rate.is_empty() {
+            "? / auto (not detected / не определяется)".to_string()
+        } else {
+            app.code_rate.clone()
+        };
+        (
+            "CONSTELLATION / СОЗВЕЗДИЕ — CODE RATE / КОД-РЕЙТ (FEC)",
+            current,
+        )
+    } else {
+        let current = match mod_order(&app.mod_mode) {
+            0 => "AUTO".to_string(),
+            m => psk_name(m).to_string(),
+        };
+        (
+            "CONSTELLATION / СОЗВЕЗДИЕ — MODULATION / МОДУЛЯЦИЯ",
+            current,
+        )
+    };
+    let mut body = vec![
+        line_styled(format!("Current/Сейчас: {current}"), dim_style()),
+        Line::default(),
+    ];
+    if app.cons_menu_rate {
+        for (i, rate) in CODE_RATE_LIST.iter().enumerate() {
+            let label = if rate.is_empty() {
+                "? / auto (unknown / неизвестно)"
+            } else {
+                rate
+            };
+            if i == app.cons_menu_sel {
+                body.push(line_styled(format!("> {label}"), accent_style()));
+            } else {
+                body.push(Line::from(format!("  {label}")));
+            }
+        }
+        body.push(Line::default());
+        body.push(Line::from(
+            "FEC code rate is not detected from the constellation; it is a manual modcod label.",
+        ));
+        body.push(Line::from(
+            "Код-рейт FEC не определяется по созвездию; это ручная метка модкода.",
+        ));
+    } else {
+        let labels = [
+            "AUTO — auto-detect / автоопределение (BPSK/QPSK/8PSK)",
+            "BPSK (2-PSK)",
+            "QPSK (4-PSK)",
+            "8PSK",
+        ];
+        for (i, label) in labels.iter().enumerate() {
+            if i == app.cons_menu_sel {
+                body.push(line_styled(format!("> {label}"), accent_style()));
+            } else {
+                body.push(Line::from(format!("  {label}")));
+            }
+        }
+        body.push(Line::default());
+        body.push(Line::from(
+            "AUTO evaluates BPSK, QPSK and 8PSK; manual selection fixes the constellation order.",
+        ));
+        body.push(Line::from(
+            "AUTO проверяет BPSK, QPSK и 8PSK; ручной выбор фиксирует порядок созвездия.",
+        ));
+    }
+    let mut lines = frame_box(&title, body, w);
+    lines.push(line_styled(
+        "↑/↓ (j/k) — select/выбор   Enter — apply/применить   Esc — cancel/отмена",
+        dim_style(),
+    ));
+    lines.truncate(height);
+    lines
+}
+
+fn render_constellation_chart(
+    c: Option<&Constellation>,
+    inner_w: usize,
+    inner_h: usize,
+) -> Vec<Line<'static>> {
+    let Some(c) = c else {
+        return vec![line_styled("waiting for IQ / ждём IQ...", dim_style())];
+    };
+    if c.points.is_empty() {
+        return vec![line_styled("waiting for IQ / ждём IQ...", dim_style())];
+    }
+    let margin = 7usize;
+    let rows = inner_h.max(4);
+    let avail_cols = inner_w.saturating_sub(margin);
+    let cols = avail_cols.min(rows * 2).max(8);
+    let left_pad = avail_cols.saturating_sub(cols) / 2;
+    let dots_w = cols * 2;
+    let dots_h = rows * 4;
+    let lim = 1.5_f64;
+    let dot_bits: [[u8; 4]; 2] = [[0x01, 0x02, 0x04, 0x40], [0x08, 0x10, 0x20, 0x80]];
+    let mut masks = vec![vec![0u8; cols]; rows];
+    for p in &c.points {
+        let x = p.re / lim;
+        let y = p.im / lim;
+        if !(-1.0..=1.0).contains(&x) || !(-1.0..=1.0).contains(&y) {
+            continue;
+        }
+        let dx = (((x + 1.0) * 0.5 * (dots_w - 1) as f64).round() as isize)
+            .clamp(0, dots_w as isize - 1) as usize;
+        let dy = (((1.0 - y) * 0.5 * (dots_h - 1) as f64).round() as isize)
+            .clamp(0, dots_h as isize - 1) as usize;
+        masks[dy / 4][dx / 2] |= dot_bits[dx & 1][dy & 3];
+    }
+    let mut lines = Vec::with_capacity(rows + 1);
+    for r in 0..rows {
+        let label = if r == 0 {
+            format!("{lim:+5.1} │")
+        } else if r == rows / 2 {
+            "   0.0 │".to_string()
+        } else if r == rows - 1 {
+            format!("{:5.1} │", -lim)
+        } else {
+            "      │".to_string()
+        };
+        let mut scatter = String::with_capacity(cols);
+        for col in 0..cols {
+            let mask = masks[r][col];
+            let ch = if mask == 0 {
+                ' '
+            } else {
+                char::from_u32(0x2800 + mask as u32).unwrap_or(' ')
+            };
+            scatter.push(ch);
+        }
+        lines.push(Line::from(vec![
+            Span::styled(label, dim_style()),
+            Span::raw(" ".repeat(left_pad)),
+            Span::styled(scatter, accent_style()),
+        ]));
+    }
+    lines.push(line_styled(
+        format!(
+            "{}└ I → (+/-{:.1}, Q ↑)",
+            " ".repeat(margin + left_pad),
+            lim
+        ),
+        dim_style(),
+    ));
+    lines
+}
+
+fn render_constellation_view(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
+    let w = width.max(24);
+    let inner = w.saturating_sub(4).max(24);
+    let state = if app.stream_err.is_some() {
+        Span::styled("● STREAM ERROR / ошибка потока", bad_style())
+    } else if app.constellation.is_none() {
+        Span::styled("◌ waiting for components / ждём компоненты", accent_style())
+    } else {
+        Span::styled("● streaming / поток", good_style())
+    };
+    let gain_text = match app.gain_db {
+        Some(g) => format!("{g:.1} dB"),
+        None => "unchanged / без изменений".to_string(),
+    };
+    let device_line = if app.device == DEVICE_HACKRF {
+        format!(
+            "Device/Устр. HackRF USB  LNA/МШУ {:.0} dB  VGA/ПЧ {:.0} dB  AMP/УМ {}",
+            app.lna_db,
+            app.vga_db,
+            if app.amp { "on" } else { "off" }
+        )
+    } else {
+        format!("URI {}  Gain/Усил. {}", app.uri, gain_text)
+    };
+    let header = vec![
+        Line::from(format!(
+            "Center/Центр {:<14}  Step/Шаг {:<7}  TrackBW/Полоса {:<9}  Rate {:<10}",
+            format!("{:.6} MHz", app.center_hz / 1e6),
+            tune_step_label(app.step_hz),
+            format!("{:.3} MHz", app.track_bw_hz / 1e6),
+            format!("{:.2} MS/s", app.rate_hz / 1e6)
+        )),
+        Line::from(vec![
+            state,
+            Span::raw("  "),
+            Span::styled(device_line, dim_style()),
+        ]),
+    ];
+    let info_lines = match &app.constellation {
+        None => vec![line_styled(
+            "No constellation yet / нет созвездия — waiting for IQ / ждём IQ...",
+            dim_style(),
+        )],
+        Some(c) => {
+            let mod_text = if c.auto {
+                format!(
+                    "{} (auto/авто {:.0}%)",
+                    psk_name(c.order),
+                    c.confidence * 100.0
+                )
+            } else {
+                format!("{} (manual/вручную)", psk_name(c.order))
+            };
+            let modcod = constellation_modcod_text(&app.mod_mode, &app.code_rate, Some(c));
+            let mut rate_src = if c.rate_auto {
+                "auto/авто".to_string()
+            } else {
+                "manual/вручную".to_string()
+            };
+            if c.direct {
+                rate_src.push_str(", raw/напрямую");
+            }
+            vec![
+                Line::from(format!(
+                    "Mod/Модуляция: {:<25} Modcod/Модкод: {}",
+                    mod_text, modcod
+                )),
+                Line::from(format!(
+                    "Symbol rate/Симв. скор.: {:.6} MS/s ({})  SPS {:.2}  Offset/Сдвиг {:+.3} kHz",
+                    c.symbol_rate_hz / 1e6,
+                    rate_src,
+                    c.sps,
+                    c.offset_hz / 1e3
+                )),
+                Line::from(format!(
+                    "EVM {:.2}%  Rel/Отн. {:.3}  M {}  Points/Точек {}",
+                    c.evm * 100.0,
+                    c.rel_err,
+                    c.order,
+                    c.points.len()
+                )),
+            ]
+        }
+    };
+    let chart_h = height.saturating_sub(15).clamp(6, 26);
+    let chart_body = render_constellation_chart(app.constellation.as_ref(), inner, chart_h);
+    let title = if app.device == DEVICE_HACKRF {
+        "HACKRF ONE"
+    } else {
+        "ANTSDR E310"
+    };
+    let status_style = if app.status_err {
+        bad_style()
+    } else {
+        dim_style()
+    };
+    let mut lines = Vec::new();
+    lines.extend(frame_box(
+        &format!("{title}  ·  CONSTELLATION / СОЗВЕЗДИЕ"),
+        header,
+        w,
+    ));
+    lines.extend(frame_box(
+        "MODULATION / МОДУЛЯЦИЯ  (? = legend/легенда)",
+        info_lines,
+        w,
+    ));
+    lines.extend(frame_box(
+        "CONSTELLATION / СОЗВЕЗДИЕ  I→ Q↑  ±1.5 (RMS=1)",
+        chart_body,
+        w,
+    ));
+    lines.push(line_styled(app.status.clone(), status_style));
+    lines.push(line_styled(
+        "←/→ tune/частота  [1] 1 kHz  [2] 1 MHz  [3] 10 MHz  ↑/↓ step/шаг",
+        dim_style(),
+    ));
+    lines.push(line_styled(
+        "m mod/меню модуляции  k FEC/меню код-рейта  c connect/подкл  u USB  g gain/усил.  p live/спектр  ? legend/легенда  q quit/выход",
         dim_style(),
     ));
     lines.truncate(height);
@@ -1278,14 +2018,34 @@ fn render_compare(app: &App, width: usize, height: usize) -> Vec<Line<'static>> 
         .clamp(10, 40);
     let header_en = format!(
         "{:<width$} {:>7} {:>7} {:>6} {:>6} {:>6} {:>5} {:>7} {:>7} {:>6} {:>6} {:>6}",
-        "signal", "Level", "Power", "SNR", "w3", "w10", "R10",
-        "dLevel", "dPower", "dSNR", "dR", "ShapeΔ",
+        "signal",
+        "Level",
+        "Power",
+        "SNR",
+        "w3",
+        "w10",
+        "R10",
+        "dLevel",
+        "dPower",
+        "dSNR",
+        "dR",
+        "ShapeΔ",
         width = name_w + 2
     );
     let header_ru = format!(
         "{:<width$} {:>7} {:>7} {:>6} {:>6} {:>6} {:>5} {:>7} {:>7} {:>6} {:>6} {:>6}",
-        "имя", "Уровень", "Мощн.", "ОСШ", "w3", "w10", "R10",
-        "ΔУров.", "ΔМощ.", "ΔОСШ", "ΔR", "ΔФорма",
+        "имя",
+        "Уровень",
+        "Мощн.",
+        "ОСШ",
+        "w3",
+        "w10",
+        "R10",
+        "ΔУров.",
+        "ΔМощ.",
+        "ΔОСШ",
+        "ΔR",
+        "ΔФорма",
         width = name_w + 2
     );
     let mut body = vec![
@@ -1343,7 +2103,12 @@ fn render_compare(app: &App, width: usize, height: usize) -> Vec<Line<'static>> 
     }
     if app.shapes.len() > max_rows {
         body.push(line_styled(
-            format!("… {}–{} of {}  (↑/↓ scroll/прокрутка)", start + 1, end, app.shapes.len()),
+            format!(
+                "… {}–{} of {}  (↑/↓ scroll/прокрутка)",
+                start + 1,
+                end,
+                app.shapes.len()
+            ),
             dim_style(),
         ));
     }
@@ -1371,11 +2136,17 @@ fn render_compare(app: &App, width: usize, height: usize) -> Vec<Line<'static>> 
             .unwrap_or_default();
         let detail = vec![
             line_styled(
-                format!("Baseline/База: {}", truncate_name(&baseline_name, inner.saturating_sub(18))),
+                format!(
+                    "Baseline/База: {}",
+                    truncate_name(&baseline_name, inner.saturating_sub(18))
+                ),
                 Style::default(),
             ),
             line_styled(
-                format!("Selected/Выбрано: {}", truncate_name(&sel_name, inner.saturating_sub(18))),
+                format!(
+                    "Selected/Выбрано: {}",
+                    truncate_name(&sel_name, inner.saturating_sub(18))
+                ),
                 Style::default(),
             ),
             line_styled(
@@ -1422,4 +2193,3 @@ fn render_compare(app: &App, width: usize, height: usize) -> Vec<Line<'static>> 
     lines.truncate(height);
     lines
 }
-

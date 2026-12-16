@@ -10,7 +10,10 @@ pub struct FftPlan {
 
 impl FftPlan {
     pub fn new(n: usize) -> Self {
-        assert!(n >= 2 && n.is_power_of_two(), "FFT size must be a power of two");
+        assert!(
+            n >= 2 && n.is_power_of_two(),
+            "FFT size must be a power of two"
+        );
         let bits = n.trailing_zeros() as usize;
         let mut rev = vec![0usize; n];
         for i in 1..n {
