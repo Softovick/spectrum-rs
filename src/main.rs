@@ -10,8 +10,8 @@ use std::path::PathBuf;
 use std::process;
 
 fn usage() {
-    println!("Usage: antsdr-tui [live] [flags]");
-    println!("       antsdr-tui compare [--dir DIR] [files...]");
+    println!("Usage: spectrum-rs [live] [flags]");
+    println!("       spectrum-rs compare [--dir DIR] [files...]");
     println!();
     println!("Live flags:");
     println!("  --device NAME      radio backend: antsdr (default) or hackrf");
@@ -28,9 +28,12 @@ fn usage() {
     println!("  --lna DB           HackRF RX LNA gain 0..40, step 8 (default: 0)");
     println!("  --vga DB           HackRF RX VGA gain 0..62, step 2 (default: 0)");
     println!("  --amp              enable HackRF RF amplifier");
-    println!("  --mod MODE         constellation PSK modulation: auto, bpsk, qpsk or 8psk");
+    println!(
+        "  --mod MODE         constellation modulation: bpsk, qpsk, 8psk, 16apsk, 32apsk or cw"
+    );
     println!("  --modcod MOD-RATE  optional modcod for constellation view (e.g. qpsk-1/4)");
-    println!("  --symbol-rate HZ   PSK symbol rate for constellation view (0 = auto)");
+    println!("  --symbol-rate HZ   symbol rate for constellation view (0 = auto)");
+    println!("  --refresh-ms MS    TUI analysis refresh interval, 100..10000 (default: 250)");
     println!("  --dir DIR          directory for saved shapes and comparison (default: .)");
     println!("  --tools-dir DIR    directory containing iio_readdev/iio_attr/hackrf_transfer");
 }
@@ -60,11 +63,12 @@ fn run_live(args: &[String]) -> Result<(), String> {
     let mut lna = 0.0;
     let mut vga = 0.0;
     let mut amp = false;
-    let mut mod_flag = "auto".to_string();
+    let mut mod_flag = "qpsk".to_string();
     let mut modcod_flag = "auto".to_string();
     let mut mod_explicit = false;
     let mut modcod_explicit = false;
     let mut symbol_rate = 0.0;
+    let mut refresh_ms = 250u64;
     let mut dir = PathBuf::from(".");
     let mut tools_dir: Option<String> = None;
     let mut usb = false;
@@ -127,6 +131,11 @@ fn run_live(args: &[String]) -> Result<(), String> {
                 modcod_explicit = true;
             }
             "--symbol-rate" => symbol_rate = parse_f64(&take("--symbol-rate")?, "--symbol-rate")?,
+            "--refresh-ms" => {
+                refresh_ms = take("--refresh-ms")?
+                    .parse::<u64>()
+                    .map_err(|_| "invalid --refresh-ms".to_string())?
+            }
             "--dir" => dir = PathBuf::from(take("--dir")?),
             "--tools-dir" => tools_dir = Some(take("--tools-dir")?),
             other => return Err(format!("unknown argument: {other}")),
@@ -140,7 +149,7 @@ fn run_live(args: &[String]) -> Result<(), String> {
         && !modcod_flag.trim().eq_ignore_ascii_case("auto")
     {
         let (mc_mod, mc_rate) = constellation::parse_modcod(&modcod_flag)?;
-        if mod_explicit && mod_mode != "auto" && mod_mode != mc_mod {
+        if mod_explicit && mod_mode != mc_mod {
             return Err(format!(
                 "conflicting --mod {mod_mode} and --modcod {modcod_flag}"
             ));
@@ -169,6 +178,9 @@ fn run_live(args: &[String]) -> Result<(), String> {
     }
     if symbol_rate < 0.0 || (symbol_rate > 0.0 && symbol_rate > rate) {
         return Err("--symbol-rate must be 0 (auto) or in (0, --rate]".to_string());
+    }
+    if !(100..=10000).contains(&refresh_ms) {
+        return Err("--refresh-ms must be in 100..10000".to_string());
     }
     let mut bw_hz = if bw == 0.0 { rate.min(40e6) } else { bw };
     if device == iio::DEVICE_HACKRF {
@@ -215,6 +227,7 @@ fn run_live(args: &[String]) -> Result<(), String> {
         mod_mode,
         code_rate,
         symbol_rate,
+        refresh_ms,
     );
     if let Some(e) = init_err {
         app.show_connect_error(e);

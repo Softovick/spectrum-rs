@@ -1,6 +1,6 @@
 use crate::constellation::{
     CODE_RATE_LIST, Constellation, MODULATION_MODES, analyze_constellation,
-    constellation_modcod_text, mod_order, psk_name,
+    constellation_modcod_text, mod_order, modulation_name,
 };
 use crate::core::{
     Analysis, Analyzer, FFT_SIZE, SampleFormat, ShapeEntry, USB_URI, compare_shapes, list_shapes,
@@ -16,7 +16,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
 use ratatui::{DefaultTerminal, Frame};
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, PartialEq)]
 enum ViewMode {
@@ -52,6 +52,7 @@ pub struct App {
     mod_mode: String,
     code_rate: String,
     symbol_rate_hz: f64,
+    refresh_ms: u64,
     shared: Option<std::sync::Arc<SharedBlock>>,
     analyzer: Analyzer,
     raw_buf: Vec<u8>,
@@ -94,6 +95,7 @@ impl App {
         mod_mode: String,
         code_rate: String,
         symbol_rate_hz: f64,
+        refresh_ms: u64,
     ) -> Self {
         let shared = stream.as_ref().map(|s| s.shared());
         Self {
@@ -114,6 +116,7 @@ impl App {
             mod_mode,
             code_rate,
             symbol_rate_hz,
+            refresh_ms,
             shared,
             analyzer: Analyzer::new(FFT_SIZE),
             raw_buf: Vec::new(),
@@ -799,6 +802,16 @@ impl App {
             }
             return;
         }
+        if key.code == KeyCode::Char('[') || key.code == KeyCode::Char(']') {
+            let delta: i64 = if key.code == KeyCode::Char(']') {
+                100
+            } else {
+                -100
+            };
+            self.refresh_ms = (self.refresh_ms as i64 + delta).clamp(100, 10000) as u64;
+            self.set_status(format!("poll/опрос: {} ms", self.refresh_ms), false);
+            return;
+        }
         if key.code == KeyCode::Char('g') {
             self.open_gain_dialog();
             return;
@@ -953,9 +966,9 @@ impl App {
 }
 
 pub fn run_tui(mut terminal: DefaultTerminal, mut app: App) -> Result<(), String> {
-    let tick_rate = Duration::from_millis(120);
     let mut last_tick = Instant::now();
     loop {
+        let tick_rate = Duration::from_millis(app.refresh_ms.clamp(100, 10000));
         terminal
             .draw(|frame| draw(frame, &app))
             .map_err(|e| e.to_string())?;
@@ -1012,6 +1025,11 @@ fn accent_style() -> Style {
 fn good_style() -> Style {
     Style::default()
         .fg(Color::Indexed(78))
+        .add_modifier(Modifier::BOLD)
+}
+fn warn_style() -> Style {
+    Style::default()
+        .fg(Color::Indexed(214))
         .add_modifier(Modifier::BOLD)
 }
 fn bad_style() -> Style {
@@ -1540,16 +1558,25 @@ fn render_legend(width: usize, height: usize) -> Vec<Line<'static>> {
         Line::default(),
         line_styled("СОЗВЕЗДИЕ / CONSTELLATION  (p)", accent_style()),
         Line::from(
-            "  p — звезда/constellation; m — меню модуляции / modulation menu (AUTO/BPSK/QPSK/8PSK)",
+            "  p — звезда/constellation; m — меню модуляции / modulation menu (BPSK/QPSK/8PSK/16APSK/32APSK/CW)",
         ),
         Line::from(
             "  k — меню код-рейта / FEC code-rate menu (? → 1/4 → 1/3 → 2/5 → 1/2 → 2/3 → 3/4 → 4/5 → 5/6 → 8/9 → 9/10)",
         ),
         Line::from(
-            "  точки/points — I/Q символов (RMS=1); EVM — ошибка; AUTO — автоопределение порядка PSK",
+            "  manual modulation / ручной выбор; Hint/Подсказка — colored blinking hint if another modulation fits better",
         ),
         Line::from(
-            "  Код-рейт из созвездия не определяется; задайте вручную (k / --modcod, напр. qpsk-1/4)",
+            "  Quality/Качество — 0..100% (higher=better; lowered on mismatch); EVM lower=better; SNR/ОСШ from EVM, dB",
+        ),
+        Line::from(
+            "  CW — немодулированная несущая (однотонная линия, без символьной скорости / single carrier)",
+        ),
+        Line::from(
+            "  Код-рейт FEC не меняет форму звезды и не определяется по ней; задайте вручную (k / --modcod, напр. qpsk-1/4)",
+        ),
+        Line::from(
+            "  [ / ] — период опроса/анализа (100..10000 мс, по умолчанию 250); --refresh-ms / refresh interval",
         ),
         Line::default(),
         line_styled("КЛАВИШИ / KEYS", accent_style()),
@@ -1680,11 +1707,14 @@ fn render_live(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
     };
     lines.push(line_styled(app.status.clone(), status_style));
     lines.push(line_styled(
-        "←/→ tune/частота  [1] 1 kHz  [2] 1 MHz  [3] 10 MHz  ↑/↓ step/шаг  -/+ TrackBW/полоса",
+        format!(
+            "←/→ tune/частота  [1] 1 kHz  [2] 1 MHz  [3] 10 MHz  ↑/↓ step/шаг  -/+ TrackBW/полоса  [ ] poll/опрос {} ms",
+            app.refresh_ms
+        ),
         dim_style(),
     ));
     lines.push(line_styled(
-        "s save/сохранить  c connect/подкл  u USB  g gain/усил.  p constellation/созвездие  Tab compare/сравнить  ? legend/легенда  q quit/выход",
+        "s save/сохр.  c conn/подкл  u USB  g gain/усил  p const/созвездие  Tab cmp/сравн.  ? legend/легенда  q quit/выход",
         dim_style(),
     ));
     lines.truncate(height);
@@ -1705,8 +1735,8 @@ fn render_cons_menu(app: &App, width: usize, height: usize) -> Vec<Line<'static>
         )
     } else {
         let current = match mod_order(&app.mod_mode) {
-            0 => "AUTO".to_string(),
-            m => psk_name(m).to_string(),
+            0 => "?".to_string(),
+            m => modulation_name(m).to_string(),
         };
         (
             "CONSTELLATION / СОЗВЕЗДИЕ — MODULATION / МОДУЛЯЦИЯ",
@@ -1739,10 +1769,12 @@ fn render_cons_menu(app: &App, width: usize, height: usize) -> Vec<Line<'static>
         ));
     } else {
         let labels = [
-            "AUTO — auto-detect / автоопределение (BPSK/QPSK/8PSK)",
             "BPSK (2-PSK)",
             "QPSK (4-PSK)",
             "8PSK",
+            "16APSK (4+12)",
+            "32APSK (4+12+16)",
+            "CW — unmodulated carrier / немодулированная несущая",
         ];
         for (i, label) in labels.iter().enumerate() {
             if i == app.cons_menu_sel {
@@ -1753,10 +1785,10 @@ fn render_cons_menu(app: &App, width: usize, height: usize) -> Vec<Line<'static>
         }
         body.push(Line::default());
         body.push(Line::from(
-            "AUTO evaluates BPSK, QPSK and 8PSK; manual selection fixes the constellation order.",
+            "Manual modulation selection; if another modulation fits better, a colored blinking hint is shown.",
         ));
         body.push(Line::from(
-            "AUTO проверяет BPSK, QPSK и 8PSK; ручной выбор фиксирует порядок созвездия.",
+            "Ручной выбор модуляции; если другая модуляция подходит лучше, показывается цветная мигающая подсказка.",
         ));
     }
     let mut lines = frame_box(&title, body, w);
@@ -1883,47 +1915,84 @@ fn render_constellation_view(app: &App, width: usize, height: usize) -> Vec<Line
             dim_style(),
         )],
         Some(c) => {
-            let mod_text = if c.auto {
-                format!(
-                    "{} (auto/авто {:.0}%)",
-                    psk_name(c.order),
-                    c.confidence * 100.0
-                )
-            } else {
-                format!("{} (manual/вручную)", psk_name(c.order))
-            };
             let modcod = constellation_modcod_text(&app.mod_mode, &app.code_rate, Some(c));
-            let mut rate_src = if c.rate_auto {
-                "auto/авто".to_string()
-            } else {
-                "manual/вручную".to_string()
-            };
-            if c.direct {
-                rate_src.push_str(", raw/напрямую");
+            let mut mod_spans = vec![Span::raw(format!(
+                "Mod/Модуляция: {}  Modcod/Модкод: {}",
+                c.modulation, modcod
+            ))];
+            if !c.hint.is_empty() {
+                let phase = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() / 500)
+                    .unwrap_or(0);
+                let hint_style = if phase % 2 == 0 {
+                    bad_style()
+                } else {
+                    warn_style()
+                };
+                mod_spans.push(Span::styled(
+                    format!("  ! Hint/Подсказка: похоже/looks like {}", c.hint),
+                    hint_style,
+                ));
             }
-            vec![
-                Line::from(format!(
-                    "Mod/Модуляция: {:<25} Modcod/Модкод: {}",
-                    mod_text, modcod
-                )),
-                Line::from(format!(
-                    "Symbol rate/Симв. скор.: {:.6} MS/s ({})  SPS {:.2}  Offset/Сдвиг {:+.3} kHz",
-                    c.symbol_rate_hz / 1e6,
-                    rate_src,
-                    c.sps,
-                    c.offset_hz / 1e3
-                )),
-                Line::from(format!(
-                    "EVM {:.2}%  Rel/Отн. {:.3}  M {}  Points/Точек {}",
-                    c.evm * 100.0,
-                    c.rel_err,
-                    c.order,
-                    c.points.len()
-                )),
-            ]
+            let mod_line = Line::from(mod_spans);
+            let qual_word = if c.quality >= 0.8 {
+                "GOOD/ХОРОШО"
+            } else if c.quality >= 0.5 {
+                "FAIR/НОРМ"
+            } else {
+                "POOR/ПЛОХО"
+            };
+            if c.order == 1 {
+                vec![
+                    mod_line,
+                    Line::from(format!(
+                        "Carrier/Несущая: {:+.3} kHz  CW (no symbol rate/без симв. скорости)  Points/Точек {}",
+                        c.offset_hz / 1e3,
+                        c.points.len()
+                    )),
+                    Line::from(format!(
+                        "Quality/Качество: {:.0}% ({})  EVM n/a  SNR/ОСШ n/a  M CW",
+                        c.quality * 100.0,
+                        qual_word
+                    )),
+                ]
+            } else {
+                let mut rate_src = if c.rate_auto {
+                    "auto/авто".to_string()
+                } else {
+                    "manual/вручную".to_string()
+                };
+                if c.direct {
+                    rate_src.push_str(", raw/напрямую");
+                }
+                vec![
+                    mod_line,
+                    Line::from(format!(
+                        "Symbol rate/Симв. скор.: {:.6} MS/s ({})  SPS {:.2}  Offset/Сдвиг {:+.3} kHz",
+                        c.symbol_rate_hz / 1e6,
+                        rate_src,
+                        c.sps,
+                        c.offset_hz / 1e3
+                    )),
+                    Line::from(format!(
+                        "Quality/Качество: {:.0}% ({})  EVM {:.2}% (lower/меньше→better/лучше)  SNR/ОСШ {:.2} dB",
+                        c.quality * 100.0,
+                        qual_word,
+                        c.evm * 100.0,
+                        c.snr_db
+                    )),
+                    Line::from(format!(
+                        "Rel/Отн. {:.3}  M {}  Points/Точек {}",
+                        c.rel_err,
+                        c.order,
+                        c.points.len()
+                    )),
+                ]
+            }
         }
     };
-    let chart_h = height.saturating_sub(15).clamp(6, 26);
+    let chart_h = height.saturating_sub(16).clamp(6, 26);
     let chart_body = render_constellation_chart(app.constellation.as_ref(), inner, chart_h);
     let title = if app.device == DEVICE_HACKRF {
         "HACKRF ONE"
@@ -1953,11 +2022,14 @@ fn render_constellation_view(app: &App, width: usize, height: usize) -> Vec<Line
     ));
     lines.push(line_styled(app.status.clone(), status_style));
     lines.push(line_styled(
-        "←/→ tune/частота  [1] 1 kHz  [2] 1 MHz  [3] 10 MHz  ↑/↓ step/шаг",
+        format!(
+            "←/→ tune/частота  [1] 1 kHz  [2] 1 MHz  [3] 10 MHz  ↑/↓ step/шаг  [ ] poll/опрос {} ms",
+            app.refresh_ms
+        ),
         dim_style(),
     ));
     lines.push(line_styled(
-        "m mod/меню модуляции  k FEC/меню код-рейта  c connect/подкл  u USB  g gain/усил.  p live/спектр  ? legend/легенда  q quit/выход",
+        "m mod/модул.  k FEC/код-рейт  c conn/подкл  u USB  g gain/усил  p live/спектр  ? legend/легенда  q quit/выход",
         dim_style(),
     ));
     lines.truncate(height);

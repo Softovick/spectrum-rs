@@ -4,13 +4,19 @@ use std::f64::consts::PI;
 use std::ops::{Add, AddAssign, Mul, Sub};
 use std::sync::LazyLock;
 
-const CONSTELLATION_MAX_SYMS: usize = 2048;
+const CONSTELLATION_MAX_SYMS: usize = 16384;
 const CONSTELLATION_TRACK_WIDTH: usize = 3;
 const RRC_ALPHA: f64 = 0.35;
 const RRC_SPAN: usize = 8;
 const RRC_RES: usize = 256;
+const CW_THRESHOLD: f64 = 0.25;
+const QUALITY_EVM_FLOOR: f64 = 0.5;
+const MISMATCH_MARGIN: f64 = 0.70;
+const MISMATCH_EQUAL: f64 = 1.02;
+const MISMATCH_INVALID: f64 = 1.10;
+const MAX_SNR_DB: f64 = 99.0;
 
-pub const MODULATION_MODES: [&str; 4] = ["auto", "qpsk", "8psk", "bpsk"];
+pub const MODULATION_MODES: [&str; 6] = ["bpsk", "qpsk", "8psk", "16apsk", "32apsk", "cw"];
 pub const CODE_RATE_LIST: [&str; 12] = [
     "", "1/4", "1/3", "2/5", "1/2", "3/5", "2/3", "3/4", "4/5", "5/6", "8/9", "9/10",
 ];
@@ -83,10 +89,12 @@ impl Mul for Complex {
 #[derive(Clone)]
 pub struct Constellation {
     pub points: Vec<Complex>,
+    pub modulation: String,
     pub order: usize,
-    pub auto: bool,
-    pub confidence: f64,
+    pub hint: String,
+    pub quality: f64,
     pub evm: f64,
+    pub snr_db: f64,
     pub rel_err: f64,
     #[allow(dead_code)]
     pub counts: Vec<usize>,
@@ -99,12 +107,14 @@ pub struct Constellation {
 
 pub fn normalize_mod_mode(s: &str) -> Result<String, String> {
     match s.trim().to_ascii_lowercase().as_str() {
-        "" | "auto" => Ok("auto".to_string()),
         "bpsk" | "2psk" => Ok("bpsk".to_string()),
         "qpsk" | "4psk" => Ok("qpsk".to_string()),
         "8psk" => Ok("8psk".to_string()),
+        "16apsk" => Ok("16apsk".to_string()),
+        "32apsk" => Ok("32apsk".to_string()),
+        "cw" => Ok("cw".to_string()),
         _ => Err(format!(
-            "unknown modulation {s:?} (use auto, bpsk, qpsk or 8psk)"
+            "unknown modulation {s:?} (use bpsk, qpsk, 8psk, 16apsk, 32apsk or cw)"
         )),
     }
 }
@@ -112,17 +122,12 @@ pub fn normalize_mod_mode(s: &str) -> Result<String, String> {
 pub fn parse_modcod(s: &str) -> Result<(String, String), String> {
     let s = s.trim();
     if s.is_empty() || s.eq_ignore_ascii_case("auto") {
-        return Ok(("auto".to_string(), String::new()));
+        return Ok((String::new(), String::new()));
     }
     let idx = s
         .find(['-', ' '])
         .ok_or_else(|| format!("invalid modcod {s:?} (use MOD-RATE, e.g. qpsk-1/4)"))?;
     let mod_mode = normalize_mod_mode(&s[..idx])?;
-    if mod_mode == "auto" {
-        return Err(format!(
-            "invalid modcod {s:?} (use MOD-RATE, e.g. qpsk-1/4)"
-        ));
-    }
     let rate = s[idx + 1..].trim();
     if rate.is_empty() || rate.chars().any(char::is_whitespace) {
         return Err(format!("invalid modcod code rate in {s:?}"));
@@ -132,18 +137,24 @@ pub fn parse_modcod(s: &str) -> Result<(String, String), String> {
 
 pub fn mod_order(mode: &str) -> usize {
     match mode {
+        "cw" => 1,
         "bpsk" => 2,
         "qpsk" => 4,
         "8psk" => 8,
+        "16apsk" => 16,
+        "32apsk" => 32,
         _ => 0,
     }
 }
 
-pub fn psk_name(order: usize) -> &'static str {
+pub fn modulation_name(order: usize) -> &'static str {
     match order {
+        1 => "CW",
         2 => "BPSK",
         4 => "QPSK",
         8 => "8PSK",
+        16 => "16APSK",
+        32 => "32APSK",
         _ => "?",
     }
 }
@@ -153,20 +164,13 @@ pub fn constellation_modcod_text(
     code_rate: &str,
     c: Option<&Constellation>,
 ) -> String {
-    if mod_mode == "auto" {
-        return match c {
-            None => "AUTO".to_string(),
-            Some(c) => {
-                let m = psk_name(c.order);
-                if code_rate.is_empty() {
-                    format!("AUTO → {m}")
-                } else {
-                    format!("{m} {code_rate} (mod auto)")
-                }
-            }
-        };
+    if c.is_some_and(|c| c.order == 1) {
+        return "CW".to_string();
     }
-    let m = psk_name(mod_order(mod_mode));
+    let m = modulation_name(mod_order(mod_mode));
+    if m == "CW" {
+        return m.to_string();
+    }
     if code_rate.is_empty() {
         format!("{m} ?")
     } else {
@@ -386,8 +390,8 @@ fn matched_filter_symbols(x: &[Complex], sps: f64, tau: f64, max_syms: usize) ->
         return Vec::new();
     }
     let mut kgen = avail as usize;
-    if kgen > max_syms + 80 {
-        kgen = max_syms + 80;
+    if kgen > max_syms {
+        kgen = max_syms;
     }
     let mut out = vec![Complex::default(); kgen];
     let inv_sps = 1.0 / sps;
@@ -413,6 +417,7 @@ fn cpow_int(mut z: Complex, m: usize) -> Complex {
     z
 }
 
+#[derive(Clone)]
 struct CarrierResult {
     points: Vec<Complex>,
     order: usize,
@@ -421,12 +426,13 @@ struct CarrierResult {
     counts: Vec<usize>,
     offset_hz: f64,
     valid: bool,
+    ring_sep_ok: bool,
 }
 
-fn phase_coherence(y: &[Complex], m_order: usize) -> f64 {
+fn tone_frequency(y: &[Complex], m_order: usize) -> (f64, f64) {
     let klen = y.len();
     if klen < 16 {
-        return 0.0;
+        return (0.0, 0.0);
     }
     let z: Vec<Complex> = y
         .iter()
@@ -473,20 +479,382 @@ fn phase_coherence(y: &[Complex], m_order: usize) -> f64 {
     for (k, v) in z.iter().enumerate() {
         sum += v.rotate(-2.0 * PI * f0 * k as f64);
     }
-    sum.abs() / klen as f64
+    (f0, sum.abs() / klen as f64)
 }
 
-fn select_carrier_order(y: &[Complex]) -> usize {
-    let mut best_m = 2usize;
-    let mut best_c = phase_coherence(y, best_m);
-    for m in [4usize, 8] {
-        let c = phase_coherence(y, m);
-        if c > best_c * 1.15 + 0.005 {
-            best_m = m;
-            best_c = c;
+fn quantile_sorted(vals: &[f64], q: f64) -> f64 {
+    if vals.is_empty() {
+        return 0.0;
+    }
+    if q <= 0.0 {
+        return vals[0];
+    }
+    if q >= 1.0 {
+        return vals[vals.len() - 1];
+    }
+    let pos = q * (vals.len() - 1) as f64;
+    let i = pos.floor() as usize;
+    if i >= vals.len() - 1 {
+        return vals[vals.len() - 1];
+    }
+    let f = pos - i as f64;
+    vals[i] * (1.0 - f) + vals[i + 1] * f
+}
+
+fn clamp01(v: f64) -> f64 {
+    v.clamp(0.0, 1.0)
+}
+
+fn ring_centers_separated(centers: &[f64]) -> bool {
+    if centers.len() == 2 {
+        return centers[0] > 1e-9 && centers[1] > centers[0] * 1.4;
+    }
+    if centers.len() == 3 {
+        return centers[0] > 1e-9
+            && centers[1] > centers[0] * 1.4
+            && centers[2] > centers[1] * 1.30;
+    }
+    true
+}
+
+fn kmeans_amps(amps: &[f64], k: usize) -> (Vec<f64>, Vec<usize>) {
+    let n = amps.len();
+    let mut labels = vec![0usize; n];
+    if n == 0 || k == 0 {
+        return (Vec::new(), labels);
+    }
+    let mut sorted = amps.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let qs: &[f64] = if k == 2 {
+        &[0.10, 0.75]
+    } else {
+        &[0.05, 0.30, 0.75]
+    };
+    let mut centers = vec![0.0; k];
+    for i in 0..k {
+        centers[i] = quantile_sorted(&sorted, qs[i]);
+    }
+    for _ in 0..25 {
+        let mut sums = vec![0.0; k];
+        let mut counts = vec![0usize; k];
+        for (i, &a) in amps.iter().enumerate() {
+            let mut best = 0usize;
+            let mut best_dist = (a - centers[0]).abs();
+            for j in 1..k {
+                let d = (a - centers[j]).abs();
+                if d < best_dist {
+                    best_dist = d;
+                    best = j;
+                }
+            }
+            labels[i] = best;
+            sums[best] += a;
+            counts[best] += 1;
+        }
+        let mut max_move = 0.0f64;
+        for j in 0..k {
+            if counts[j] > 0 {
+                let next = sums[j] / counts[j] as f64;
+                max_move = max_move.max((next - centers[j]).abs());
+                centers[j] = next;
+            }
+        }
+        if max_move < 1e-9 {
+            break;
         }
     }
-    best_m
+    let mut order: Vec<usize> = (0..k).collect();
+    order.sort_by(|&a, &b| {
+        centers[a]
+            .partial_cmp(&centers[b])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut sorted_centers = vec![0.0; k];
+    let mut remap = vec![0usize; k];
+    for (new_idx, &old_idx) in order.iter().enumerate() {
+        sorted_centers[new_idx] = centers[old_idx];
+        remap[old_idx] = new_idx;
+    }
+    for l in labels.iter_mut() {
+        *l = remap[*l];
+    }
+    (sorted_centers, labels)
+}
+
+fn wrap_phase(mut x: f64) -> f64 {
+    while x > PI {
+        x -= 2.0 * PI;
+    }
+    while x < -PI {
+        x += 2.0 * PI;
+    }
+    x
+}
+
+fn recover_apsk(y: &[Complex], ring_counts: &[usize], rs_hz: f64) -> CarrierResult {
+    let klen = y.len();
+    let msum: usize = ring_counts.iter().sum();
+    let mut res = CarrierResult {
+        points: Vec::new(),
+        order: msum,
+        evm: 1.0,
+        rel_err: 1.0,
+        counts: Vec::new(),
+        offset_hz: 0.0,
+        valid: false,
+        ring_sep_ok: false,
+    };
+    if klen < 16 {
+        return res;
+    }
+    let two_pi = 2.0 * PI;
+    let (fz, _) = tone_frequency(y, 4);
+    let mut fc = fz / 4.0;
+    let amps: Vec<f64> = y.iter().map(|v| v.abs()).collect();
+    let mut sorted_amps = amps.clone();
+    sorted_amps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let inner_thr = quantile_sorted(&sorted_amps, 0.08);
+    let mut sum_re = 0.0;
+    let mut sum_im = 0.0;
+    for (i, v) in y.iter().enumerate() {
+        if amps[i] > inner_thr || amps[i] <= 0.0 {
+            continue;
+        }
+        let rot = v.rotate(-two_pi * fc * i as f64);
+        let a = rot.abs();
+        if a < 1e-30 {
+            continue;
+        }
+        let z4 = cpow_int(Complex::new(rot.re / a, rot.im / a), 4);
+        sum_re += z4.re;
+        sum_im += z4.im;
+    }
+    let mut phase0 = if sum_re != 0.0 || sum_im != 0.0 {
+        sum_im.atan2(sum_re) / 4.0
+    } else {
+        0.0
+    };
+    let mut centers: Vec<f64> = Vec::new();
+    let mut labels: Vec<usize> = Vec::new();
+    let mut pts: Vec<Complex> = Vec::new();
+    let mut pta: Vec<f64> = Vec::new();
+    for iter in 0..3 {
+        pts = vec![Complex::default(); klen];
+        pta = vec![0.0; klen];
+        for (i, v) in y.iter().enumerate() {
+            let ang = two_pi * fc * i as f64 + phase0;
+            let p = v.rotate(-ang);
+            pts[i] = p;
+            pta[i] = p.abs();
+        }
+        let (c, l) = kmeans_amps(&pta, ring_counts.len());
+        centers = c;
+        labels = l;
+        if iter == 2 {
+            break;
+        }
+        let (mut wsum, mut ksum, mut rsum, mut kksum, mut krsum) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        for (i, p) in pts.iter().enumerate() {
+            let a = pta[i];
+            if a <= 1e-30 {
+                continue;
+            }
+            let r = labels[i];
+            let step = two_pi / ring_counts[r] as f64;
+            let th = p.im.atan2(p.re);
+            let idx = (th / step).round();
+            let err = wrap_phase(th - idx * step);
+            let w = a * a;
+            let kf = i as f64;
+            wsum += w;
+            ksum += w * kf;
+            rsum += w * err;
+            kksum += w * kf * kf;
+            krsum += w * kf * err;
+        }
+        if wsum <= 0.0 {
+            break;
+        }
+        let mean_k = ksum / wsum;
+        let mean_r = rsum / wsum;
+        let den = kksum - ksum * ksum / wsum;
+        if den <= 1e-12 {
+            break;
+        }
+        let slope = (krsum - ksum * rsum / wsum) / den;
+        let intercept = mean_r - slope * mean_k;
+        fc += slope / two_pi;
+        phase0 += intercept;
+    }
+    let psum: f64 = pts.iter().map(|p| p.norm2()).sum();
+    let rms = (psum / klen as f64).sqrt().max(1e-30);
+    let mean_amp = pta.iter().sum::<f64>() / klen as f64;
+    let norm_centers: Vec<f64> = centers.iter().map(|c| c / rms).collect();
+    let mut counts = vec![0usize; msum];
+    let mut points = Vec::with_capacity(klen);
+    let (mut sum_evm2, mut sum_rel2) = (0.0, 0.0);
+    let mut neval = 0usize;
+    let mut ring_offset = 0usize;
+    for (r, &npts) in ring_counts.iter().enumerate() {
+        let step = two_pi / npts as f64;
+        let rr = norm_centers[r];
+        for (i, p) in pts.iter().enumerate() {
+            if labels[i] != r || pta[i] < mean_amp * 0.1 {
+                continue;
+            }
+            let yn = Complex::new(p.re / rms, p.im / rms);
+            let th = yn.im.atan2(yn.re);
+            let idx = (th / step).round();
+            let ideal_ang = idx * step;
+            let ideal = Complex::new(rr * ideal_ang.cos(), rr * ideal_ang.sin());
+            let dr = yn.re - ideal.re;
+            let di = yn.im - ideal.im;
+            sum_evm2 += dr * dr + di * di;
+            let err = wrap_phase(th - ideal_ang);
+            let rel_step = err / step;
+            sum_rel2 += rel_step * rel_step;
+            let bin = (idx as isize).rem_euclid(npts as isize) as usize + ring_offset;
+            counts[bin] += 1;
+            points.push(yn);
+            neval += 1;
+        }
+        ring_offset += npts;
+    }
+    if neval == 0 {
+        return res;
+    }
+    let n = neval as f64;
+    res.points = points;
+    res.counts = counts;
+    res.evm = (sum_evm2 / n).sqrt();
+    res.rel_err = (sum_rel2 / n).sqrt();
+    res.offset_hz = fc * rs_hz;
+    let min_count = (neval / 100).max(1);
+    let used = res.counts.iter().filter(|&&c| c >= min_count).count();
+    res.valid = used == msum;
+    res.ring_sep_ok = ring_centers_separated(&centers);
+    res
+}
+
+fn detect_cw(x: &[Complex], fs: f64) -> Option<Constellation> {
+    let n = x.len();
+    if n < 256 || fs <= 0.0 {
+        return None;
+    }
+    let nfft = next_pow2(n);
+    let mut re = vec![0.0; nfft];
+    let mut im = vec![0.0; nfft];
+    for (i, v) in x.iter().enumerate() {
+        let w = 0.5 - 0.5 * (2.0 * PI * i as f64 / (n - 1) as f64).cos();
+        re[i] = v.re * w;
+        im[i] = v.im * w;
+    }
+    FftPlan::new(nfft).fft(&mut re, &mut im);
+    let power = |b: usize| re[b] * re[b] + im[b] * im[b];
+    let mut total = 0.0;
+    let mut peak_bin = 0usize;
+    let mut peak_power = -1.0;
+    for b in 0..nfft {
+        let p = power(b);
+        total += p;
+        if p > peak_power {
+            peak_power = p;
+            peak_bin = b;
+        }
+    }
+    if total <= 0.0 || peak_power <= 0.0 {
+        return None;
+    }
+    let mut band = 0.0;
+    for d in -5isize..=5 {
+        band += power((peak_bin as isize + d).rem_euclid(nfft as isize) as usize);
+    }
+    let frac = band / total;
+    if frac < CW_THRESHOLD {
+        return None;
+    }
+    let b0 = (peak_bin + nfft - 1) % nfft;
+    let b2 = (peak_bin + 1) % nfft;
+    let den = power(b0) - 2.0 * peak_power + power(b2);
+    let mut delta = if den != 0.0 {
+        0.5 * (power(b0) - power(b2)) / den
+    } else {
+        0.0
+    };
+    if !(-0.5..=0.5).contains(&delta) {
+        delta = 0.0;
+    }
+    let mut f0 = (peak_bin as f64 + delta) / nfft as f64;
+    if f0 >= 0.5 {
+        f0 -= 1.0;
+    }
+    let mut sr = 0.0;
+    let mut si = 0.0;
+    for (i, v) in x.iter().enumerate() {
+        let rot = v.rotate(-2.0 * PI * f0 * i as f64);
+        sr += rot.re;
+        si += rot.im;
+    }
+    let phase0 = si.atan2(sr);
+    let psum: f64 = x.iter().map(|v| v.norm2()).sum();
+    let rms = (psum / n as f64).sqrt();
+    if rms < 1e-30 {
+        return None;
+    }
+    let stride = (n / 1024).max(1);
+    let mut points = Vec::with_capacity(n / stride + 1);
+    for i in (0..n).step_by(stride) {
+        let rot = x[i].rotate(-(2.0 * PI * f0 * i as f64 + phase0));
+        points.push(Complex::new(rot.re / rms, rot.im / rms));
+    }
+    let npoints = points.len();
+    Some(Constellation {
+        points,
+        modulation: "CW".to_string(),
+        order: 1,
+        hint: String::new(),
+        quality: clamp01(frac),
+        evm: 0.0,
+        snr_db: 0.0,
+        rel_err: 0.0,
+        counts: vec![npoints],
+        symbol_rate_hz: 0.0,
+        offset_hz: f0 * fs,
+        sps: 0.0,
+        direct: false,
+        rate_auto: false,
+    })
+}
+
+fn evaluate_mod_order(symbols: &[Complex], order: usize, rs_hz: f64) -> CarrierResult {
+    match order {
+        16 => recover_apsk(symbols, &[4, 12], rs_hz),
+        32 => recover_apsk(symbols, &[4, 12, 16], rs_hz),
+        _ => {
+            let (rotated, offset_hz) = recover_points(symbols, order, rs_hz);
+            evaluate_points(&rotated, order, offset_hz)
+        }
+    }
+}
+
+fn candidate_usable(c: &CarrierResult, order: usize) -> bool {
+    c.valid && (order < 16 || c.ring_sep_ok)
+}
+
+fn mismatch_likely(selected: &CarrierResult, alt: &CarrierResult) -> bool {
+    if alt.order == selected.order {
+        return false;
+    }
+    if alt.evm < selected.evm * MISMATCH_MARGIN {
+        return true;
+    }
+    if alt.order < selected.order && alt.evm <= selected.evm * MISMATCH_EQUAL {
+        return true;
+    }
+    if !selected.valid && alt.order < selected.order {
+        return true;
+    }
+    !selected.valid && alt.evm <= selected.evm * MISMATCH_INVALID
 }
 
 fn recover_points(y: &[Complex], m_order: usize, rs_hz: f64) -> (Vec<Complex>, f64) {
@@ -568,6 +936,7 @@ fn evaluate_points(pts_norm: &[Complex], m_order: usize, offset_hz: f64) -> Carr
         counts: vec![0; m_order],
         offset_hz,
         valid: false,
+        ring_sep_ok: false,
     };
     if pts_norm.len() < 16 {
         return res;
@@ -633,6 +1002,13 @@ pub fn analyze_constellation(
     }
     remove_mean(&mut x);
     let rate_auto = symbol_rate_hint <= 0.0;
+    if mode == "cw" {
+        if let Some(mut cw) = detect_cw(&x, fs) {
+            cw.rate_auto = rate_auto;
+            return Ok(cw);
+        }
+        return Err("CW carrier not detected".to_string());
+    }
     let mut rs_use = symbol_rate_hint;
     let mut direct = false;
     if rate_auto {
@@ -678,21 +1054,45 @@ pub fn analyze_constellation(
     if symbols.len() < 16 {
         return Err("not enough symbols for constellation".to_string());
     }
-    let track_order = select_carrier_order(&symbols);
-    let (rotated, offset_hz) = recover_points(&symbols, track_order, measured_rs);
-    let eval_order = if mode == "auto" {
-        track_order
-    } else {
-        mod_order(&mode)
+    let selected_order = mod_order(&mode);
+    let best = evaluate_mod_order(&symbols, selected_order, measured_rs);
+    let mut alt: Option<CarrierResult> = None;
+    for order in [2usize, 4, 8, 16, 32] {
+        if order == selected_order {
+            continue;
+        }
+        let c = evaluate_mod_order(&symbols, order, measured_rs);
+        if !candidate_usable(&c, order) {
+            continue;
+        }
+        if alt.as_ref().is_none_or(|a| c.evm < a.evm) {
+            alt = Some(c);
+        }
+    }
+    let hint = match alt.as_ref() {
+        Some(a) if mismatch_likely(&best, a) => modulation_name(a.order).to_string(),
+        _ => String::new(),
     };
-    let best = evaluate_points(&rotated, eval_order, offset_hz);
-    let confidence = (1.0 - best.rel_err / 0.25).clamp(0.0, 1.0);
+    let mut quality = clamp01(1.0 - best.evm / QUALITY_EVM_FLOOR);
+    if !hint.is_empty() {
+        quality *= 0.5;
+    }
+    if !best.valid {
+        quality *= 0.5;
+    }
+    let snr_db = if best.evm > 1e-6 {
+        (-20.0 * best.evm.log10()).clamp(0.0, MAX_SNR_DB)
+    } else {
+        MAX_SNR_DB
+    };
     Ok(Constellation {
         points: best.points,
+        modulation: modulation_name(best.order).to_string(),
         order: best.order,
-        auto: mode == "auto",
-        confidence,
+        hint,
+        quality,
         evm: best.evm,
+        snr_db,
         rel_err: best.rel_err,
         counts: best.counts,
         symbol_rate_hz: measured_rs,
@@ -783,21 +1183,18 @@ mod tests {
     }
 
     #[test]
-    fn auto_detects_bpsk_qpsk_8psk() {
+    fn explicit_psk_selection() {
         let fs = 10e6;
         let rs = 1.25e6;
         let foff = 12e3;
-        for order in [2usize, 4, 8] {
+        for (mode, order) in [("bpsk", 2usize), ("qpsk", 4), ("8psk", 8)] {
             let raw = synth_psk(order, fs, rs, 32768, foff, 0.015, 100 + order as u64);
-            let c = analyze_constellation(&raw, fs, SampleFormat::Sc16, "auto", 0.0).unwrap();
-            assert_eq!(c.order, order, "detected {} for {}", c.order, order);
-            assert!(c.auto);
+            let c = analyze_constellation(&raw, fs, SampleFormat::Sc16, mode, 0.0).unwrap();
+            assert_eq!(c.order, order, "order {} for {mode}", c.order);
+            assert_eq!(c.modulation, modulation_name(order));
+            assert!(c.hint.is_empty(), "unexpected hint {:?}", c.hint);
             assert!(c.evm < 0.16, "order {order} EVM {}", c.evm);
-            assert!(
-                c.confidence >= 0.35,
-                "order {order} confidence {}",
-                c.confidence
-            );
+            assert!(c.snr_db >= 15.0, "order {order} SNR {}", c.snr_db);
             assert!(
                 ((c.symbol_rate_hz - rs) / rs).abs() <= 0.002,
                 "order {order} rate {}",
@@ -814,11 +1211,19 @@ mod tests {
     }
 
     #[test]
+    fn noisy_qpsk_has_no_mismatch_hint() {
+        let raw = synth_psk(4, 10e6, 1.25e6, 32768, 12000.0, 0.8, 42);
+        let c = analyze_constellation(&raw, 10e6, SampleFormat::Sc16, "qpsk", 0.0).unwrap();
+        assert_eq!(c.modulation, "QPSK", "order {} EVM {}", c.order, c.evm);
+        assert!(c.hint.is_empty(), "false mismatch hint {:?}", c.hint);
+    }
+
+    #[test]
     fn manual_mode_and_modcod() {
         let raw = synth_psk(8, 10e6, 1.25e6, 32768, -8e3, 0.01, 777);
         let c = analyze_constellation(&raw, 10e6, SampleFormat::Sc16, "8psk", 0.0).unwrap();
-        assert!(!c.auto);
         assert_eq!(c.order, 8);
+        assert!(c.hint.is_empty(), "unexpected hint {:?}", c.hint);
         assert!(c.evm < 0.16);
         assert!(c.rate_auto);
         assert_eq!(
@@ -829,8 +1234,13 @@ mod tests {
             parse_modcod("8psk 3/4").unwrap(),
             ("8psk".to_string(), "3/4".to_string())
         );
+        assert_eq!(
+            parse_modcod("auto").unwrap(),
+            (String::new(), String::new())
+        );
         assert!(parse_modcod("bad").is_err());
         assert!(normalize_mod_mode("16psk").is_err());
+        assert!(normalize_mod_mode("auto").is_err());
     }
 
     #[test]
@@ -846,9 +1256,156 @@ mod tests {
             raw.extend_from_slice(&re.to_le_bytes());
             raw.extend_from_slice(&im.to_le_bytes());
         }
-        let c = analyze_constellation(&raw, fs, SampleFormat::Sc16, "auto", 0.0).unwrap();
+        let c = analyze_constellation(&raw, fs, SampleFormat::Sc16, "qpsk", 0.0).unwrap();
         assert!(c.direct);
         assert_eq!(c.order, 4);
+        assert!(c.hint.is_empty());
         assert!(c.evm < 0.05);
+    }
+    fn synth_apsk(
+        name: &str,
+        fs: f64,
+        rs: f64,
+        samples: usize,
+        foff: f64,
+        noise_frac: f64,
+        seed: u64,
+    ) -> Vec<u8> {
+        let (counts, radii, phis): (Vec<usize>, Vec<f64>, Vec<f64>) = match name {
+            "16apsk" => (vec![4, 12], vec![1.0, 3.15], vec![PI / 4.0, PI / 12.0]),
+            _ => (
+                vec![4, 12, 16],
+                vec![1.0, 2.84, 5.27],
+                vec![PI / 4.0, PI / 12.0, 0.0],
+            ),
+        };
+        let total: usize = counts.iter().sum();
+        let power: f64 = counts
+            .iter()
+            .zip(&radii)
+            .map(|(&c, &r)| c as f64 * r * r)
+            .sum::<f64>()
+            / total as f64;
+        let norm = power.sqrt();
+        let mut points = Vec::new();
+        for (cnt, (&r, &phi)) in counts.iter().zip(radii.iter().zip(&phis)) {
+            for k in 0..*cnt {
+                let ph = phi + 2.0 * PI * k as f64 / *cnt as f64;
+                points.push(Complex::new(r * ph.cos() / norm, r * ph.sin() / norm));
+            }
+        }
+        let mut rng = Rng(seed);
+        let sps = fs / rs;
+        let span = 8usize;
+        let nsym = samples / sps as usize + 2 * span + 8;
+        let syms: Vec<Complex> = (0..nsym).map(|_| points[rng.intn(points.len())]).collect();
+        let mut sig = vec![Complex::default(); samples];
+        let start = span as f64 * sps;
+        for (n, dst) in sig.iter_mut().enumerate() {
+            let mut sum = Complex::default();
+            for (k, s) in syms.iter().enumerate() {
+                let off = n as f64 - (k as f64 * sps - start);
+                if off.abs() > span as f64 * sps {
+                    continue;
+                }
+                sum += *s * Complex::new(rrc_lookup(off.abs() / sps), 0.0);
+            }
+            *dst = sum;
+        }
+        let rms = (sig.iter().map(|v| v.norm2()).sum::<f64>() / samples as f64)
+            .sqrt()
+            .max(1e-12);
+        let scale = 4000.0 / rms;
+        let noise = noise_frac * rms;
+        let mut raw = Vec::with_capacity(samples * 4);
+        for (n, v) in sig.iter().enumerate() {
+            let ph = 2.0 * PI * foff * n as f64 / fs;
+            let mut z = v.rotate(ph);
+            if noise > 0.0 {
+                z += Complex::new(rng.normal() * noise, rng.normal() * noise);
+            }
+            let re = (z.re * scale).round() as i16;
+            let im = (z.im * scale).round() as i16;
+            raw.extend_from_slice(&re.to_le_bytes());
+            raw.extend_from_slice(&im.to_le_bytes());
+        }
+        raw
+    }
+
+    fn synth_cw(fs: f64, freq: f64, noise_frac: f64, samples: usize) -> Vec<u8> {
+        let mut raw = Vec::with_capacity(samples * 4);
+        for n in 0..samples {
+            let ph = 2.0 * PI * freq * n as f64 / fs;
+            let mut re = 3000.0 * ph.cos();
+            let mut im = 3000.0 * ph.sin();
+            if noise_frac > 0.0 {
+                let nf = n as f64;
+                re += 3000.0 * noise_frac * ((nf * 0.7).sin() + (nf * 1.9).sin());
+                im += 3000.0 * noise_frac * ((nf * 0.4).cos() + (nf * 2.1).cos());
+            }
+            raw.extend_from_slice(&(re.round() as i16).to_le_bytes());
+            raw.extend_from_slice(&(im.round() as i16).to_le_bytes());
+        }
+        raw
+    }
+
+    #[test]
+    fn explicit_apsk_and_cw_selection() {
+        let fs = 10e6;
+        let rs = 1.25e6;
+        for (name, order) in [("16apsk", 16usize), ("32apsk", 32usize)] {
+            let raw = synth_apsk(name, fs, rs, 32768, 12000.0, 0.02, 200 + order as u64);
+            let c = analyze_constellation(&raw, fs, SampleFormat::Sc16, name, 0.0).unwrap();
+            assert_eq!(c.order, order, "{name}: order {}", c.order);
+            assert_eq!(c.modulation, modulation_name(order));
+            assert!(c.hint.is_empty(), "{name}: unexpected hint {:?}", c.hint);
+            assert!(c.evm < 0.17, "{name}: EVM {}", c.evm);
+            assert!(c.quality > 0.45, "{name}: quality {}", c.quality);
+            assert!(
+                c.counts.iter().all(|&n| n > 0),
+                "{name}: counts {:?}",
+                c.counts
+            );
+        }
+        let raw = synth_cw(fs, 2300.0, 0.08, 65536);
+        let c = analyze_constellation(&raw, fs, SampleFormat::Sc16, "cw", 0.0).unwrap();
+        assert_eq!(c.order, 1);
+        assert_eq!(c.modulation, "CW");
+        assert!(c.hint.is_empty());
+        assert!(c.quality > 0.45, "CW quality {}", c.quality);
+        assert!(
+            (c.offset_hz - 2300.0).abs() < 1000.0,
+            "CW offset {}",
+            c.offset_hz
+        );
+        assert!(normalize_mod_mode("16apsk").is_ok());
+        assert!(normalize_mod_mode("32apsk").is_ok());
+        assert!(normalize_mod_mode("cw").is_ok());
+        assert!(normalize_mod_mode("auto").is_err());
+    }
+
+    #[test]
+    fn mismatch_hint_and_snr() {
+        let fs = 10e6;
+        let rs = 1.25e6;
+        let raw8 = synth_psk(8, fs, rs, 32768, 12e3, 0.015, 808);
+        let good = analyze_constellation(&raw8, fs, SampleFormat::Sc16, "8psk", 0.0).unwrap();
+        let wrong = analyze_constellation(&raw8, fs, SampleFormat::Sc16, "qpsk", 0.0).unwrap();
+        assert_eq!(wrong.hint, "8PSK");
+        assert!(wrong.quality < 0.6, "quality {}", wrong.quality);
+        assert!(good.hint.is_empty(), "good hint {:?}", good.hint);
+        assert!(good.quality > wrong.quality);
+        assert!(good.snr_db >= 15.0 && wrong.snr_db > 0.0);
+        let raw4 = synth_psk(4, fs, rs, 32768, 12e3, 0.01, 404);
+        for mode in ["8psk", "16apsk", "32apsk"] {
+            let c = analyze_constellation(&raw4, fs, SampleFormat::Sc16, mode, 0.0).unwrap();
+            assert_eq!(c.hint, "QPSK", "mode {mode}");
+            assert!(c.quality < 0.5, "mode {mode} quality {}", c.quality);
+        }
+        let raw16 = synth_apsk("16apsk", fs, 3e6, 131072, 800.0, 0.02, 1616);
+        for (mode, want) in [("8psk", "16APSK"), ("qpsk", "16APSK")] {
+            let c = analyze_constellation(&raw16, fs, SampleFormat::Sc16, mode, 0.0).unwrap();
+            assert_eq!(c.hint, want, "mode {mode}");
+        }
     }
 }

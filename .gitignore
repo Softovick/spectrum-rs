@@ -1,4 +1,4 @@
 # Local build output
 /target
-/antsdr-tui
-/antsdr-tui.exe
+/spectrum-rs
+/spectrum-rs.exe
