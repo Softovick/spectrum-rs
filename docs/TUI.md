@@ -270,17 +270,13 @@ Diagram: synthetic RRC with `Rs = 5 MHz`, `α = 0.20` and `α = 0.35`. Changing 
 
 ## Build
 
-```sh
-cargo build --release
-```
-
-Windows cross-build from Linux:
+Static builds use the musl target (Linux) and cross-compilation (arm64/Windows):
 
 ```sh
-CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
-  cargo build --release --target x86_64-pc-windows-gnu
+make build-all VERSION=0.1.0
+# outputs: spectrum-rs, spectrum-rs-arm64, spectrum-rs.exe
 ```
 
-The Linux binary is `target/release/spectrum-rs`; the Windows cross-build output is `target/x86_64-pc-windows-gnu/release/spectrum-rs.exe`. On Windows build natively with `cargo build --release`.
+The Linux binaries are statically linked (no `glibc` dependency). `make build-linux-arm64` needs `aarch64-linux-musl-gcc`; `make build-windows` needs `x86_64-w64-mingw32-gcc`. `--version` prints the build version. Pushing a tag `v*` runs `.github/workflows/release.yml` and publishes static binaries in a GitHub Release.
 
-Or use the Makefile: `make build`, `make build-windows`, `make test`, `make fmt`, `make clean`. Requires `iio_attr` and `iio_readdev` from libiio; on Linux they are already installed in the system. `hackrf_info` and `hackrf_transfer` come from the `hackrf` / `hackrf-tools` package.
+Also available: `make build`, `make test`, `make fmt`, `make clean`. Requires `iio_attr` and `iio_readdev` from libiio; on Linux they are already installed in the system. `hackrf_info` and `hackrf_transfer` come from the `hackrf` / `hackrf-tools` package.

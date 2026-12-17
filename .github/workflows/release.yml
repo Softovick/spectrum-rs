@@ -1,0 +1,41 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,x86_64-pc-windows-gnu
+      - name: Install cross toolchains
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu gcc-mingw-w64-x86-64 musl-tools
+      - name: Test
+        run: cargo test --locked
+      - name: Build static binaries
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          make build-all VERSION="$VERSION" ARM64_LINKER=aarch64-linux-gnu-gcc
+          mkdir -p release
+          cp spectrum-rs release/spectrum-rs-linux-amd64
+          cp spectrum-rs-arm64 release/spectrum-rs-linux-arm64
+          cp spectrum-rs.exe release/spectrum-rs-windows-amd64.exe
+          cp LICENSE-MIT LICENSE-APACHE release/
+          (cd release && sha256sum * > SHA256SUMS)
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" release/* \
+            --title "spectrum-rs $GITHUB_REF_NAME" \
+            --generate-notes

@@ -12,29 +12,36 @@ Terminal spectrum analyzer for **ANTSDR E310** (libiio over IP/USB) and **HackRF
 
 ## Build
 
-```sh
-cargo build --release
-```
-
-Windows cross-build from Linux:
+Static builds use the musl target (Linux) and cross-compilation (arm64/Windows):
 
 ```sh
-CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
-  cargo build --release --target x86_64-pc-windows-gnu
+make build-all
+# outputs: spectrum-rs, spectrum-rs-arm64, spectrum-rs.exe
+make build VERSION=0.1.0
 ```
 
-Or use the Makefile: `make build` (Linux), `make build-windows` (Windows), `make test`, `make fmt`, `make clean`.
+The Linux binaries are statically linked (no `glibc` dependency). `make build-linux-arm64` needs `aarch64-linux-musl-gcc`; `make build-windows` needs `x86_64-w64-mingw32-gcc`. `--version` prints the build version.
+
+## Releases
+
+Pushing a tag `vX.Y.Z` triggers `.github/workflows/release.yml`, which builds static Linux amd64, Linux arm64 and Windows amd64 binaries and attaches them to the GitHub Release. Locally:
+
+```sh
+git tag v0.1.0
+git push origin v0.1.0
+```
 
 ## Run
 
 ```sh
-./target/release/spectrum-rs                      # auto-detect HackRF, fall back to ANTSDR ip:192.168.1.10
-./target/release/spectrum-rs --freq 950e6 --gain 20
-./target/release/spectrum-rs --hackrf --rate 10e6 --freq 950e6 --lna 0 --vga 0 --amp
-./target/release/spectrum-rs --mod 8psk --symbol-rate 0      # manual modulation (default qpsk); press p for constellation
-./target/release/spectrum-rs --refresh-ms 250             # analysis refresh interval 100..10000 ms ([ / ] in TUI)
-./target/release/spectrum-rs --modcod qpsk-1/4            # manual modulation + code-rate label
-./target/release/spectrum-rs compare --dir .      # compare saved *.json shapes
+./spectrum-rs                      # auto-detect HackRF, fall back to ANTSDR ip:192.168.1.10
+./spectrum-rs --version            # print version
+./spectrum-rs --freq 950e6 --gain 20
+./spectrum-rs --hackrf --rate 10e6 --freq 950e6 --lna 0 --vga 0 --amp
+./spectrum-rs --mod 8psk --symbol-rate 0      # manual modulation (default qpsk); press p for constellation
+./spectrum-rs --refresh-ms 250             # analysis refresh interval 100..10000 ms ([ / ] in TUI)
+./spectrum-rs --modcod qpsk-1/4            # manual modulation + code-rate label
+./spectrum-rs compare --dir .      # compare saved *.json shapes
 ```
 
 Without connection flags the utility checks for HackRF via `hackrf_info`, then tries ANTSDR `ip:192.168.1.10`; on failure it opens the connection menu.
@@ -65,6 +72,10 @@ Constellation view uses automatic symbol-rate and timing recovery by default; pa
 ```sh
 cargo test
 ```
+
+## License
+
+Licensed under either of MIT (`LICENSE-MIT`) or Apache-2.0 (`LICENSE-APACHE`) at your option.
 
 ## Documentation
 

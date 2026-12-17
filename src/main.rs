@@ -9,9 +9,14 @@ use std::io::{self, BufRead, IsTerminal};
 use std::path::PathBuf;
 use std::process;
 
+fn version() -> &'static str {
+    option_env!("SPECTRUM_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
 fn usage() {
     println!("Usage: spectrum-rs [live] [flags]");
     println!("       spectrum-rs compare [--dir DIR] [files...]");
+    println!("       spectrum-rs --version");
     println!();
     println!("Live flags:");
     println!("  --device NAME      radio backend: antsdr (default) or hackrf");
@@ -366,6 +371,15 @@ fn run_compare(args: &[String]) -> Result<(), String> {
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
+    if args.len() == 1
+        && matches!(
+            args[0].as_str(),
+            "--version" | "-version" | "version" | "-V"
+        )
+    {
+        println!("spectrum-rs {}", version());
+        return;
+    }
     if args.first().map(|s| s.as_str()) == Some("compare") {
         if let Err(e) = run_compare(&args[1..]) {
             eprintln!("error: {e}");

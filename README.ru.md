@@ -12,29 +12,36 @@
 
 ## Сборка
 
-```sh
-cargo build --release
-```
-
-Кросс-сборка Windows из Linux:
+Статические сборки используют musl (Linux) и кросс-компиляцию (arm64/Windows):
 
 ```sh
-CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
-  cargo build --release --target x86_64-pc-windows-gnu
+make build-all
+# файлы: spectrum-rs, spectrum-rs-arm64, spectrum-rs.exe
+make build VERSION=0.1.0
 ```
 
-Или через Makefile: `make build` (Linux), `make build-windows` (Windows), `make test`, `make fmt`, `make clean`.
+Linux-бинарники статические (без зависимости от `glibc`). Для `make build-linux-arm64` нужен `aarch64-linux-musl-gcc`, для `make build-windows` — `x86_64-w64-mingw32-gcc`. `--version` печатает версию сборки.
+
+## Релизы
+
+Пуш тега `vX.Y.Z` запускает `.github/workflows/release.yml`, который собирает статические бинарники Linux amd64, Linux arm64 и Windows amd64 и прикрепляет их к GitHub Release. Локально:
+
+```sh
+git tag v0.1.0
+git push origin v0.1.0
+```
 
 ## Запуск
 
 ```sh
-./target/release/spectrum-rs                      # автоопределение HackRF, иначе ANTSDR ip:192.168.1.10
-./target/release/spectrum-rs --freq 950e6 --gain 20
-./target/release/spectrum-rs --hackrf --rate 10e6 --freq 950e6 --lna 0 --vga 0 --amp
-./target/release/spectrum-rs --mod 8psk --symbol-rate 0      # ручной выбор модуляции (по умолчанию qpsk); p — созвездие
-./target/release/spectrum-rs --refresh-ms 250             # период опроса 100..10000 мс ([ / ] в TUI)
-./target/release/spectrum-rs --modcod qpsk-1/4            # ручной modcod (модуляция + код-рейт)
-./target/release/spectrum-rs compare --dir .      # сравнить сохранённые *.json
+./spectrum-rs                      # автоопределение HackRF, иначе ANTSDR ip:192.168.1.10
+./spectrum-rs --version            # версия сборки
+./spectrum-rs --freq 950e6 --gain 20
+./spectrum-rs --hackrf --rate 10e6 --freq 950e6 --lna 0 --vga 0 --amp
+./spectrum-rs --mod 8psk --symbol-rate 0      # ручной выбор модуляции (по умолчанию qpsk); p — созвездие
+./spectrum-rs --refresh-ms 250             # период опроса 100..10000 мс ([ / ] в TUI)
+./spectrum-rs --modcod qpsk-1/4            # ручной modcod (модуляция + код-рейт)
+./spectrum-rs compare --dir .      # сравнить сохранённые *.json
 ```
 
 Без флагов подключения утилита проверяет HackRF через `hackrf_info`, затем пробует ANTSDR `ip:192.168.1.10`; при ошибке открывается меню подключения.
@@ -65,6 +72,10 @@ CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
 ```sh
 cargo test
 ```
+
+## Лицензия
+
+Лицензировано на условиях MIT (`LICENSE-MIT`) или Apache-2.0 (`LICENSE-APACHE`) на выбор.
 
 ## Документация
 

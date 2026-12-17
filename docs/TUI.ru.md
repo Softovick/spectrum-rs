@@ -270,17 +270,13 @@ CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
 
 ## Сборка
 
-```sh
-cargo build --release
-```
-
-Кросс-сборка Windows из Linux:
+Статические сборки используют musl (Linux) и кросс-компиляцию (arm64/Windows):
 
 ```sh
-CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
-  cargo build --release --target x86_64-pc-windows-gnu
+make build-all VERSION=0.1.0
+# файлы: spectrum-rs, spectrum-rs-arm64, spectrum-rs.exe
 ```
 
-Бинарник для Linux — `target/release/spectrum-rs`; результат кросс-сборки Windows — `target/x86_64-pc-windows-gnu/release/spectrum-rs.exe`. На Windows собирайте нативно (`cargo build --release`).
+Linux-бинарники статические (без зависимости от `glibc`). Для `make build-linux-arm64` нужен `aarch64-linux-musl-gcc`, для `make build-windows` — `x86_64-w64-mingw32-gcc`. `--version` печатает версию сборки. Пуш тега `v*` запускает `.github/workflows/release.yml` и публикует статические бинарники в GitHub Release.
 
-Или через Makefile: `make build`, `make build-windows`, `make test`, `make fmt`, `make clean`. Для работы нужны `iio_attr` и `iio_readdev` из libiio; на Linux они уже установлены в системе. `hackrf_info` и `hackrf_transfer` входят в пакет `hackrf` / `hackrf-tools`.
+Также доступны: `make build`, `make test`, `make fmt`, `make clean`. Для работы нужны `iio_attr` и `iio_readdev` из libiio; на Linux они уже установлены в системе. `hackrf_info` и `hackrf_transfer` входят в пакет `hackrf` / `hackrf-tools`.

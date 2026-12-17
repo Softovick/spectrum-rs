@@ -1,4 +1,5 @@
 # Local build output
 /target
 /spectrum-rs
+/spectrum-rs-arm64
 /spectrum-rs.exe
