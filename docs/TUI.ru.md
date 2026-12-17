@@ -115,6 +115,7 @@ CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
 | `g` | меню усиления: HackRF `LNA`/`VGA`/`AMP`; ANTSDR ручной `RX Gain` (`a` — авто) |
 | `p` | созвездие (авто BPSK/QPSK/8PSK/16APSK/32APSK/CW; повторно — возврат к live) |
 | `m` / `k` | модуляция `AUTO/BPSK/QPSK/8PSK/16APSK/32APSK/CW` / метка код-рейта FEC |
+| `n` | символьная скорость (ширина канала) в МГц, напр. `3`; `0`/`auto` = авто; `--symbol-rate` |
 | `[` / `]` | период опроса/анализа −/+ 100 мс (100..10000 мс) |
 | `c` | изменить подключение (ввести `hackrf` или IP/URI ANTSDR) |
 | `u` | быстро переключиться на ANTSDR USB RNDIS `ip:192.168.2.1` |

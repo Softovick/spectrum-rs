@@ -52,6 +52,7 @@ pub struct App {
     mod_mode: String,
     code_rate: String,
     symbol_rate_hz: f64,
+    sym_input: String,
     refresh_ms: u64,
     shared: Option<std::sync::Arc<SharedBlock>>,
     analyzer: Analyzer,
@@ -67,6 +68,7 @@ pub struct App {
     editing_conn: bool,
     selecting_cons: bool,
     editing_gain: bool,
+    editing_sym: bool,
     gain_sel: usize,
     orig_gain_db: Option<f64>,
     orig_lna_db: f64,
@@ -116,6 +118,7 @@ impl App {
             mod_mode,
             code_rate,
             symbol_rate_hz,
+            sym_input: String::new(),
             refresh_ms,
             shared,
             analyzer: Analyzer::new(FFT_SIZE),
@@ -131,6 +134,7 @@ impl App {
             editing_conn: false,
             selecting_cons: false,
             editing_gain: false,
+            editing_sym: false,
             gain_sel: 0,
             orig_gain_db: None,
             orig_lna_db: 0.0,
@@ -602,6 +606,78 @@ impl App {
         self.set_status("gain applied / усиление применено", false);
     }
 
+    fn open_sym_dialog(&mut self) {
+        self.editing_sym = true;
+        self.sym_input.clear();
+        if self.symbol_rate_hz > 0.0 {
+            self.sym_input = format!("{}", self.symbol_rate_hz / 1e6);
+        }
+        self.set_status("symbol rate / символьная скорость", false);
+    }
+
+    fn handle_sym_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.editing_sym = false;
+                self.set_status(
+                    "symbol rate cancelled / символьная скорость отменена",
+                    false,
+                );
+            }
+            KeyCode::Backspace => {
+                self.sym_input.pop();
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.sym_input.clear();
+            }
+            KeyCode::Enter => {
+                let raw = self.sym_input.trim().to_ascii_lowercase();
+                if raw.is_empty() || raw == "0" || raw == "auto" {
+                    self.symbol_rate_hz = 0.0;
+                    self.editing_sym = false;
+                    self.constellation = None;
+                    self.last_seq = 0;
+                    self.set_status("symbol rate: auto / авто", false);
+                    return;
+                }
+                let txt = raw
+                    .strip_suffix("ms/s")
+                    .or_else(|| raw.strip_suffix("msps"))
+                    .or_else(|| raw.strip_suffix("mhz"))
+                    .unwrap_or(&raw);
+                match txt.parse::<f64>() {
+                    Ok(v) if v.is_finite() && v > 0.0 => {
+                        if v * 1e6 > self.rate_hz {
+                            self.set_status(
+                                "symbol rate must be in (0, sample rate] / скорость не выше частоты выборки",
+                                true,
+                            );
+                        } else {
+                            self.symbol_rate_hz = v * 1e6;
+                            self.editing_sym = false;
+                            self.constellation = None;
+                            self.last_seq = 0;
+                            self.set_status(
+                                format!("symbol rate: {:.6} MS/s / символьная скорость", v),
+                                false,
+                            );
+                        }
+                    }
+                    _ => self.set_status(
+                        "invalid symbol rate (MHz, e.g. 3 or 3.0) / некорректная скорость",
+                        true,
+                    ),
+                }
+            }
+            KeyCode::Char(c)
+                if !key.modifiers.contains(KeyModifiers::CONTROL) && c.is_ascii_graphic() =>
+            {
+                self.sym_input.push(c);
+            }
+            _ => {}
+        }
+    }
+
     fn handle_gain_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Esc => {
@@ -747,6 +823,10 @@ impl App {
             self.handle_gain_key(key);
             return;
         }
+        if self.editing_sym {
+            self.handle_sym_key(key);
+            return;
+        }
         if self.selecting_cons {
             let count = if self.cons_menu_rate {
                 CODE_RATE_LIST.len()
@@ -814,6 +894,10 @@ impl App {
         }
         if key.code == KeyCode::Char('g') {
             self.open_gain_dialog();
+            return;
+        }
+        if self.mode == ViewMode::Constellation && key.code == KeyCode::Char('n') {
+            self.open_sym_dialog();
             return;
         }
         if key.code == KeyCode::Char('p') {
@@ -887,11 +971,17 @@ impl App {
                 self.open_connect_dialog();
                 self.set_status("select connection / выберите подключение", false);
             }
+            KeyCode::Char('n') => self.open_sym_dialog(),
             KeyCode::Char('u') => {
                 self.connect_input(USB_URI);
             }
             _ => {}
         }
+    }
+
+    #[cfg(test)]
+    pub fn handle_key_for_test(&mut self, key: KeyEvent) {
+        self.handle_key(key);
     }
 
     fn handle_live_key(&mut self, key: KeyEvent) {
@@ -990,12 +1080,105 @@ pub fn run_tui(mut terminal: DefaultTerminal, mut app: App) -> Result<(), String
     Ok(())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_app(rate_hz: f64) -> App {
+        App::new(
+            RadioConfig {
+                device: "antsdr".into(),
+                uri: "ip:127.0.0.1".into(),
+                center_hz: 950e6,
+                rate_hz,
+                bw_hz: rate_hz,
+                gain_db: None,
+                lna_db: 0.0,
+                vga_db: 0.0,
+                amp: false,
+                tools_dir: None,
+            },
+            std::env::temp_dir(),
+            8e6,
+            None,
+            true,
+            "qpsk".into(),
+            String::new(),
+            0.0,
+            250,
+        )
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn type_str(app: &mut App, s: &str) {
+        for c in s.chars() {
+            app.handle_key_for_test(key(KeyCode::Char(c)));
+        }
+    }
+
+    #[test]
+    fn symbol_rate_dialog() {
+        let mut app = test_app(20e6);
+        app.mode = ViewMode::Constellation;
+        app.handle_key_for_test(key(KeyCode::Char('n')));
+        assert!(app.editing_sym);
+        type_str(&mut app, "3");
+        app.handle_key_for_test(key(KeyCode::Enter));
+        assert!(!app.editing_sym);
+        assert_eq!(app.symbol_rate_hz, 3e6);
+        assert!(app.status.contains("3.000000"));
+
+        app.handle_key_for_test(key(KeyCode::Char('n')));
+        assert_eq!(app.sym_input, "3");
+        app.handle_key_for_test(key(KeyCode::Esc));
+        assert!(!app.editing_sym);
+        assert_eq!(app.symbol_rate_hz, 3e6);
+
+        app.handle_key_for_test(key(KeyCode::Char('n')));
+        app.handle_key_for_test(key(KeyCode::Char('u')));
+        app.handle_key_for_test(key(KeyCode::Backspace));
+        app.handle_key_for_test(key(KeyCode::Backspace));
+        type_str(&mut app, "0");
+        app.handle_key_for_test(key(KeyCode::Enter));
+        assert_eq!(app.symbol_rate_hz, 0.0);
+
+        app.handle_key_for_test(key(KeyCode::Char('n')));
+        app.handle_key_for_test(key(KeyCode::Backspace));
+        app.handle_key_for_test(key(KeyCode::Backspace));
+        type_str(&mut app, "3.5ms/s");
+        app.handle_key_for_test(key(KeyCode::Enter));
+        assert_eq!(app.symbol_rate_hz, 3.5e6);
+
+        let mut over = test_app(10e6);
+        over.mode = ViewMode::Constellation;
+        over.handle_key_for_test(key(KeyCode::Char('n')));
+        type_str(&mut over, "99");
+        over.handle_key_for_test(key(KeyCode::Enter));
+        assert!(over.editing_sym);
+        assert!(over.status_err);
+        assert_eq!(over.symbol_rate_hz, 0.0);
+
+        let mut bad = test_app(20e6);
+        bad.mode = ViewMode::Constellation;
+        bad.handle_key_for_test(key(KeyCode::Char('n')));
+        type_str(&mut bad, "abc");
+        bad.handle_key_for_test(key(KeyCode::Enter));
+        assert!(bad.editing_sym);
+        assert!(bad.status_err);
+    }
+}
+
 fn draw(frame: &mut Frame, app: &App) {
     let area = frame.area();
     let lines = if app.editing_conn {
         render_connect(app, area.width as usize, area.height as usize)
     } else if app.editing_gain {
         render_gain(app, area.width as usize, area.height as usize)
+    } else if app.editing_sym {
+        render_sym(app, area.width as usize, area.height as usize)
     } else if app.selecting_cons {
         render_cons_menu(app, area.width as usize, area.height as usize)
     } else if app.show_legend {
@@ -1430,6 +1613,39 @@ fn render_connect(app: &App, width: usize, height: usize) -> Vec<Line<'static>> 
     lines
 }
 
+fn render_sym(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
+    let w = width.max(24);
+    let cur = if app.symbol_rate_hz > 0.0 {
+        format!("{:.6} MS/s (manual/вручную)", app.symbol_rate_hz / 1e6)
+    } else {
+        "auto / авто".to_string()
+    };
+    let body = vec![
+        line_styled(format!("Current/Сейчас: {cur}"), dim_style()),
+        line_styled(
+            format!("Sample rate/Частота выборки: {:.3} MHz", app.rate_hz / 1e6),
+            dim_style(),
+        ),
+        Line::default(),
+        line_styled(format!("> {}", app.sym_input), accent_style()),
+        Line::default(),
+        Line::from(
+            "Enter in MHz, e.g. 3 or 3.0 (3 MS/s); 0 or auto = auto-detect / автоопределение.",
+        ),
+        Line::from("Ввод в МГц, напр. 3 или 3.0 (3 МС/с); 0 или auto — автоопределение."),
+        Line::from("Channel bandwidth/ширина канала — PULSES/ИМПУЛЬСЫ: -/+ TrackBW/полоса (live)."),
+        Line::default(),
+        Line::from("Enter apply/прим.  Esc cancel/отм.  Backspace del"),
+    ];
+    let mut lines = frame_box(
+        "CONSTELLATION / СОЗВЕЗДИЕ — SYMBOL RATE / СИМВОЛЬНАЯ СКОРОСТЬ",
+        body,
+        w,
+    );
+    lines.truncate(height);
+    lines
+}
+
 fn render_gain(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
     let w = width.max(24);
     let hackrf = app.device == DEVICE_HACKRF;
@@ -1562,6 +1778,9 @@ fn render_legend(width: usize, height: usize) -> Vec<Line<'static>> {
         ),
         Line::from(
             "  k — меню код-рейта / FEC code-rate menu (? → 1/4 → 1/3 → 2/5 → 1/2 → 2/3 → 3/4 → 4/5 → 5/6 → 8/9 → 9/10)",
+        ),
+        Line::from(
+            "  n — символьная скорость (ширина канала) в МГц / symbol rate in MHz; 0/auto = авто; --symbol-rate",
         ),
         Line::from(
             "  manual modulation / ручной выбор; Hint/Подсказка — colored blinking hint if another modulation fits better",
@@ -2029,7 +2248,7 @@ fn render_constellation_view(app: &App, width: usize, height: usize) -> Vec<Line
         dim_style(),
     ));
     lines.push(line_styled(
-        "m mod/модул.  k FEC/код-рейт  c conn/подкл  u USB  g gain/усил  p live/спектр  ? legend/легенда  q quit/выход",
+        "m mod/модул.  k FEC/код-рейт  n symbol rate/симв. скор.  c conn/подкл  u USB  g gain/усил  p live/спектр  ? legend/легенда  q quit/выход",
         dim_style(),
     ));
     lines.truncate(height);
