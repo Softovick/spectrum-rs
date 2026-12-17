@@ -949,6 +949,8 @@ impl App {
             KeyCode::Right | KeyCode::Char('l') => self.tune(self.step_hz),
             KeyCode::Up => self.cycle_step(1),
             KeyCode::Down => self.cycle_step(-1),
+            KeyCode::Char('-') | KeyCode::Char('_') => self.change_track(-1e6),
+            KeyCode::Char('+') | KeyCode::Char('=') => self.change_track(1e6),
             KeyCode::Char('m') => {
                 self.selecting_cons = true;
                 self.cons_menu_rate = false;
@@ -1117,6 +1119,19 @@ mod tests {
         for c in s.chars() {
             app.handle_key_for_test(key(KeyCode::Char(c)));
         }
+    }
+
+    #[test]
+    fn track_bw_in_constellation() {
+        let mut app = test_app(20e6);
+        app.track_bw_hz = 10e6;
+        app.mode = ViewMode::Constellation;
+        app.handle_key_for_test(key(KeyCode::Char('+')));
+        assert_eq!(app.track_bw_hz, 11e6);
+        assert!(!app.status_err);
+        app.handle_key_for_test(key(KeyCode::Char('-')));
+        assert_eq!(app.track_bw_hz, 10e6);
+        assert!(!app.status_err);
     }
 
     #[test]
@@ -1783,6 +1798,9 @@ fn render_legend(width: usize, height: usize) -> Vec<Line<'static>> {
             "  n — символьная скорость (ширина канала) в МГц / symbol rate in MHz; 0/auto = авто; --symbol-rate",
         ),
         Line::from(
+            "  -/+ — полоса анализа TrackBW (работает в live и в созвездии) / tracking bandwidth, live and constellation",
+        ),
+        Line::from(
             "  manual modulation / ручной выбор; Hint/Подсказка — colored blinking hint if another modulation fits better",
         ),
         Line::from(
@@ -1800,7 +1818,7 @@ fn render_legend(width: usize, height: usize) -> Vec<Line<'static>> {
         Line::default(),
         line_styled("КЛАВИШИ / KEYS", accent_style()),
         Line::from(
-            "  ←/→ h/l — частота/tune; ↑/↓ — шаг/step (live) / выбор/select (compare); -/+ — BW",
+            "  ←/→ h/l — частота/tune; ↑/↓ — шаг/step (live) / выбор/select (compare); -/+ — полоса/BW",
         ),
         Line::from(
             "  s — сохранить/save; p — созвездие/constellation; Tab — live↔compare; g — усиление/gain",
@@ -2248,7 +2266,7 @@ fn render_constellation_view(app: &App, width: usize, height: usize) -> Vec<Line
         dim_style(),
     ));
     lines.push(line_styled(
-        "m mod/модул.  k FEC/код-рейт  n symbol rate/симв. скор.  c conn/подкл  u USB  g gain/усил  p live/спектр  ? legend/легенда  q quit/выход",
+        "m mod/модул.  k FEC/код-рейт  n symbol rate/симв. скор.  -/+ TrackBW/полоса  c conn/подкл  u USB  g gain/усил  p live/спектр  ? legend/легенда  q quit/выход",
         dim_style(),
     ));
     lines.truncate(height);
